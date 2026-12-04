@@ -1,0 +1,77 @@
+name: Sync components to pre
+
+on:
+  push:
+    branches:
+      - dev
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-pre
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout dev
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Sync components to pre branch
+        run: |
+          set -euo pipefail
+
+          DEV_SHA="$(git rev-parse --short HEAD)"
+          DEV_SUBJECT="$(git log -1 --pretty=%s)"
+
+          # 配布対象を一時ディレクトリへ退避（components/配下の全コンポーネント + 付属ファイル）
+          DIST_DIR="$(mktemp -d)"
+          if [ -d components ]; then
+            cp -a components/. "$DIST_DIR/"
+          fi
+          for f in README.md .gitignore LICENSE; do
+            if [ -f "$f" ]; then
+              cp -a "$f" "$DIST_DIR/"
+            fi
+          done
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          # pre ブランチを取得（未作成なら main から作成）
+          git fetch origin main
+          HAS_ORIGIN_PRE=false
+          if git ls-remote --exit-code --heads origin pre >/dev/null 2>&1; then
+            HAS_ORIGIN_PRE=true
+            git fetch origin pre
+            git checkout -B pre origin/pre
+          else
+            git checkout -B pre origin/main
+          fi
+
+          # main が進んでいる場合（PR マージ後など）は履歴を同期しておく
+          if ! git merge-base --is-ancestor origin/main HEAD; then
+            git merge --no-edit -X ours origin/main
+          fi
+
+          # 作業ツリーから .git 以外をすべて削除して配布対象を配置
+          find . -mindepth 1 -maxdepth 1 ! -name '.git' -exec rm -rf {} +
+          cp -a "$DIST_DIR/." .
+          rm -rf "$DIST_DIR"
+
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "sync: ${DEV_SUBJECT} (${DEV_SHA})"
+          fi
+
+          # pre が未作成、または origin/pre と差分があれば push
+          if [ "$HAS_ORIGIN_PRE" = "false" ] || [ "$(git rev-parse HEAD)" != "$(git rev-parse origin/pre)" ]; then
+            git push origin pre
+          else
+            echo "No changes to sync to pre."
+          fi
