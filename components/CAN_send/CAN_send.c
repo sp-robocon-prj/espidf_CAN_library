@@ -267,6 +267,39 @@ esp_err_t can_send_multi(can_send_handle_t handle, const can_send_frame_t *frame
         return ESP_ERR_TIMEOUT;
     }
 
+    /*
+     * 投入前に Bus-Off とキュー空き数を事前チェックする:
+     * - 過負荷時の esp_driver_twai 内部 ESP_LOGE("tx queue full") スパムによる CPU 占有を防止
+     * - 複数 ID バッチが途中まで投入される（部分送信）のを防止
+     */
+    twai_node_status_t status = {0};
+    esp_err_t info_err = twai_node_get_info(handle->node, &status, NULL);
+    if (info_err != ESP_OK) {
+        xSemaphoreGive(handle->tx_mutex);
+        return info_err;
+    }
+    if (status.state == TWAI_ERROR_BUS_OFF) {
+        xSemaphoreGive(handle->tx_mutex);
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (count <= handle->tx_queue_depth) {
+        if (status.tx_queue_remaining < count) {
+            xSemaphoreGive(handle->tx_mutex);
+            return ESP_ERR_TIMEOUT;
+        }
+    } else if (status.tx_queue_remaining == 0) {
+        xSemaphoreGive(handle->tx_mutex);
+        return ESP_ERR_TIMEOUT;
+    }
+
+    if (uxQueueMessagesWaiting(handle->free_slot_queue) < count) {
+        reclaim_slots_if_driver_idle(handle);
+        if (count <= handle->pool_size && uxQueueMessagesWaiting(handle->free_slot_queue) < count) {
+            xSemaphoreGive(handle->tx_mutex);
+            return ESP_ERR_TIMEOUT;
+        }
+    }
+
     esp_err_t ret = ESP_OK;
     for (size_t i = 0; i < count; i++) {
         ret = enqueue_single_frame_nowait_locked(handle, &frames[i]);
