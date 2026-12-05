@@ -17,6 +17,7 @@ struct can_receive_ctx_s {
     twai_node_handle_t node;
     QueueHandle_t rx_queue;
     SemaphoreHandle_t ctrl_mutex;
+    bool overwrite_on_full;
     atomic_uint_fast32_t rx_count;
     atomic_uint_fast32_t rx_drop_count;
 };
@@ -61,6 +62,14 @@ static bool IRAM_ATTR can_receive_on_rx_done(twai_node_handle_t handle,
 
     if (xQueueSendFromISR(ctx->rx_queue, &msg, &higher_prio_woken) == pdTRUE) {
         atomic_fetch_add_explicit(&ctx->rx_count, 1, memory_order_relaxed);
+    } else if (ctx->overwrite_on_full) {
+        /* リアルタイム優先: 最古フレームを破棄して最新フレームを格納 */
+        can_receive_frame_t discarded;
+        (void)xQueueReceiveFromISR(ctx->rx_queue, &discarded, &higher_prio_woken);
+        if (xQueueSendFromISR(ctx->rx_queue, &msg, &higher_prio_woken) == pdTRUE) {
+            atomic_fetch_add_explicit(&ctx->rx_count, 1, memory_order_relaxed);
+        }
+        atomic_fetch_add_explicit(&ctx->rx_drop_count, 1, memory_order_relaxed);
     } else {
         atomic_fetch_add_explicit(&ctx->rx_drop_count, 1, memory_order_relaxed);
     }
@@ -184,17 +193,6 @@ static esp_err_t apply_filter_stopped(twai_node_handle_t node, const can_receive
     }
 }
 
-static TickType_t ms_to_ticks(int timeout_ms)
-{
-    if (timeout_ms < 0) {
-        return portMAX_DELAY;
-    }
-    if (timeout_ms == 0) {
-        return 0;
-    }
-    return pdMS_TO_TICKS((uint32_t)timeout_ms);
-}
-
 esp_err_t can_receive_init(const can_receive_config_t *config, can_receive_handle_t *out_handle)
 {
     ESP_RETURN_ON_FALSE(config != NULL && out_handle != NULL, ESP_ERR_INVALID_ARG, TAG, "config or out_handle is NULL");
@@ -204,6 +202,8 @@ esp_err_t can_receive_init(const can_receive_config_t *config, can_receive_handl
     esp_err_t ret = ESP_OK;
     struct can_receive_ctx_s *ctx = calloc(1, sizeof(struct can_receive_ctx_s));
     ESP_RETURN_ON_FALSE(ctx != NULL, ESP_ERR_NO_MEM, TAG, "Failed to allocate context");
+
+    ctx->overwrite_on_full = config->overwrite_on_full;
 
     uint32_t rx_depth = (config->rx_queue_depth > 0) ? config->rx_queue_depth : CAN_RECEIVE_DEFAULT_RX_QUEUE_DEPTH;
     ctx->rx_queue = xQueueCreate(rx_depth, sizeof(can_receive_frame_t));
@@ -223,7 +223,7 @@ esp_err_t can_receive_init(const can_receive_config_t *config, can_receive_handl
             .bitrate = config->bitrate,
         },
         .timestamp_resolution_hz = config->enable_timestamp ? 1000000U : 0U,
-        .fail_retry_cnt = -1,
+        .fail_retry_cnt = 0,
         /* Normal モードでは ESP-IDF ドライバ仕様上 tx_queue_depth >= 1 が必須 */
         .tx_queue_depth = config->listen_only ? 0U : 1U,
         .flags = {
@@ -275,12 +275,13 @@ esp_err_t can_receive_deinit(can_receive_handle_t handle)
     return ESP_OK;
 }
 
-esp_err_t can_receive_read(can_receive_handle_t handle, can_receive_frame_t *out_frame, int timeout_ms)
+esp_err_t can_receive_read(can_receive_handle_t handle, can_receive_frame_t *out_frame)
 {
     ESP_RETURN_ON_FALSE(handle != NULL && out_frame != NULL, ESP_ERR_INVALID_ARG, TAG, "Invalid arguments");
 
-    if (xQueueReceive(handle->rx_queue, out_frame, ms_to_ticks(timeout_ms)) != pdTRUE) {
-        return ESP_ERR_TIMEOUT;
+    /* タイムアウト 0 で即取り出し（待機なし） */
+    if (xQueueReceive(handle->rx_queue, out_frame, 0) != pdTRUE) {
+        return ESP_ERR_NOT_FOUND;
     }
     return ESP_OK;
 }

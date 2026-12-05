@@ -103,13 +103,14 @@ typedef struct {
     uint32_t bitrate;                   /**< バス通信速度 [bps] (例: 500000, 1000000) */
     uint32_t rx_queue_depth;            /**< 受信キュー深さ (0指定時は CAN_RECEIVE_DEFAULT_RX_QUEUE_DEPTH) */
     can_receive_filter_config_t filter; /**< 受信フィルタ設定 (全受信 / 単一ID / Dual ID) */
+    bool overwrite_on_full;             /**< true: キュー満杯時に最古フレームを破棄して最新を保持[推奨] / false: 新規を破棄 */
     bool listen_only;                   /**< true: Listen-Only (ACK返送なし)。1対1通信など通常は false */
     bool no_receive_rtr;                /**< true: リモートフレーム(RTR)を受信しない */
     bool enable_timestamp;              /**< true: 受信フレームにマイクロ秒タイムスタンプを付与 */
 } can_receive_config_t;
 
 /**
- * @brief 推奨デフォルト設定マクロ（全標準ID受信・Normalモード）
+ * @brief リアルタイム受信向けデフォルト設定マクロ（全標準ID受信・Normalモード・満杯時最新優先）
  */
 #define CAN_RECEIVE_CONFIG_DEFAULT(tx_pin, rx_pin, bus_bitrate) { \
     .tx_gpio = (tx_pin),                                          \
@@ -117,6 +118,7 @@ typedef struct {
     .bitrate = (bus_bitrate),                                     \
     .rx_queue_depth = CAN_RECEIVE_DEFAULT_RX_QUEUE_DEPTH,         \
     .filter = CAN_RECEIVE_FILTER_CONFIG_ACCEPT_ALL(),             \
+    .overwrite_on_full = true,                                    \
     .listen_only = false,                                         \
     .no_receive_rtr = false,                                      \
     .enable_timestamp = false,                                    \
@@ -142,7 +144,7 @@ typedef struct {
     uint16_t rx_error_count;    /**< 受信エラーカウンタ (REC) */
     uint32_t bus_err_count;     /**< 累計バスエラー回数 */
     uint32_t rx_count;          /**< 累計受信フレーム数（キュー投入成功数） */
-    uint32_t rx_drop_count;     /**< キュー満杯によるドロップ数 */
+    uint32_t rx_drop_count;     /**< キュー満杯による破棄フレーム数 */
     uint32_t rx_queue_waiting;  /**< 現在キューに溜まっている未読フレーム数 */
 } can_receive_status_t;
 
@@ -168,17 +170,16 @@ esp_err_t can_receive_init(const can_receive_config_t *config, can_receive_handl
 esp_err_t can_receive_deinit(can_receive_handle_t handle);
 
 /**
- * @brief 受信キューから標準IDフレームを1件取り出す
+ * @brief 受信キューから標準IDフレームを1件即座に取り出す（非ブロッキング・待機なし）
  *
- * @param[in]  handle     CAN受信ハンドル
- * @param[out] out_frame  受信フレームの格納先
- * @param[in]  timeout_ms 受信待ちタイムアウト [ms] (0: 非ブロッキング, -1: 無制限待機)
+ * @param[in]  handle    CAN受信ハンドル
+ * @param[out] out_frame 受信フレームの格納先
  * @return
- *      - ESP_OK: 受信成功
+ *      - ESP_OK: 受信フレームを取得
+ *      - ESP_ERR_NOT_FOUND: 未読フレームなし（待機せず即返却）
  *      - ESP_ERR_INVALID_ARG: 引数不正
- *      - ESP_ERR_TIMEOUT: タイムアウト（受信フレームなし）
  */
-esp_err_t can_receive_read(can_receive_handle_t handle, can_receive_frame_t *out_frame, int timeout_ms);
+esp_err_t can_receive_read(can_receive_handle_t handle, can_receive_frame_t *out_frame);
 
 /**
  * @brief 実行中に受信フィルタ設定（全受信 / 単一ID / Dual ID）を変更する

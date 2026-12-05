@@ -6,8 +6,8 @@
 #include "CAN_receive.h"
 
 /**
- * 1: 送信側デモ（複数IDへ異なるデータを一括送信）
- * 0: 受信側デモ（Dual ID フィルタで2つの標準IDを受信）
+ * 1: 送信側デモ（複数IDへ異なるデータを待機なしで一括即配信）
+ * 0: 受信側デモ（Dual ID フィルタで2つの標準IDを非ブロッキング受信）
  */
 #define APP_ROLE_SENDER     1
 
@@ -24,6 +24,7 @@ static const char *TAG = "can_demo";
 __attribute__((unused))
 static void run_sender_demo(void)
 {
+    /* デフォルトで fail_retry_cnt = 0（シングルショット即配信） */
     can_send_config_t cfg = CAN_SEND_CONFIG_DEFAULT(CAN_TX_GPIO, CAN_RX_GPIO, CAN_BITRATE_BPS);
     can_send_handle_t tx_handle = NULL;
     ESP_ERROR_CHECK(can_send_init(&cfg, &tx_handle));
@@ -31,7 +32,7 @@ static void run_sender_demo(void)
 
     uint8_t seq = 0;
     while (1) {
-        /* 複数の異なる標準IDへ、それぞれ別データをまとめて一括送信 */
+        /* 複数の異なる標準IDへ、それぞれ別データを待機なしで一括即送信 */
         can_send_frame_t batch[] = {
             {
                 .id = CAN_ID_MOTOR_A,
@@ -50,30 +51,24 @@ static void run_sender_demo(void)
             },
         };
 
-        esp_err_t err = can_send_multi(tx_handle, batch, sizeof(batch) / sizeof(batch[0]), 100);
-        if (err == ESP_OK) {
-            err = can_send_wait_all_done(tx_handle, 100);
-        }
-
-        if (err == ESP_OK) {
-            ESP_LOGI(TAG, "Sent 3 frames (seq=%u)", seq);
-        } else {
+        esp_err_t err = can_send_multi(tx_handle, batch, sizeof(batch) / sizeof(batch[0]));
+        if (err != ESP_OK) {
             ESP_LOGW(TAG, "Send failed: %s", esp_err_to_name(err));
-            can_send_status_t st = {0};
-            if (can_send_get_status(tx_handle, &st) == ESP_OK && st.state == TWAI_ERROR_BUS_OFF) {
+            if (err == ESP_ERR_INVALID_STATE) {
                 ESP_LOGW(TAG, "Bus-Off detected, starting recovery...");
                 can_send_recover(tx_handle);
             }
         }
 
         seq++;
-        vTaskDelay(pdMS_TO_TICKS(500));
+        vTaskDelay(pdMS_TO_TICKS(10));
     }
 }
 
 __attribute__((unused))
 static void run_receiver_demo(void)
 {
+    /* デフォルトで overwrite_on_full = true（キュー満杯時は古いフレームを破棄して最新を保持） */
     can_receive_config_t cfg = CAN_RECEIVE_CONFIG_DEFAULT(CAN_TX_GPIO, CAN_RX_GPIO, CAN_BITRATE_BPS);
     /* Dual ID フィルタ例: 0x101 と 0x200 の2つの標準IDのみ受信 */
     cfg.filter = (can_receive_filter_config_t)CAN_RECEIVE_FILTER_CONFIG_DUAL_ID(
@@ -87,19 +82,21 @@ static void run_receiver_demo(void)
 
     can_receive_frame_t rx_frame = {0};
     while (1) {
-        esp_err_t err = can_receive_read(rx_handle, &rx_frame, 1000);
-        if (err == ESP_OK) {
+        /* 届いているフレームを待機なしでまとめて取得 */
+        while (can_receive_read(rx_handle, &rx_frame) == ESP_OK) {
             ESP_LOGI(TAG, "RX ID=0x%03X len=%u data=[%02X %02X %02X %02X %02X %02X %02X %02X]",
                      rx_frame.id, rx_frame.len,
                      rx_frame.data[0], rx_frame.data[1], rx_frame.data[2], rx_frame.data[3],
                      rx_frame.data[4], rx_frame.data[5], rx_frame.data[6], rx_frame.data[7]);
-        } else if (err == ESP_ERR_TIMEOUT) {
-            can_receive_status_t st = {0};
-            if (can_receive_get_status(rx_handle, &st) == ESP_OK && st.state == TWAI_ERROR_BUS_OFF) {
-                ESP_LOGW(TAG, "Bus-Off detected, starting recovery...");
-                can_receive_recover(rx_handle);
-            }
         }
+
+        can_receive_status_t st = {0};
+        if (can_receive_get_status(rx_handle, &st) == ESP_OK && st.state == TWAI_ERROR_BUS_OFF) {
+            ESP_LOGW(TAG, "Bus-Off detected, starting recovery...");
+            can_receive_recover(rx_handle);
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(10));
     }
 }
 

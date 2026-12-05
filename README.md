@@ -1,18 +1,22 @@
 # espidf_CAN_library
 
-ESP-IDF（新 TWAI ドライバ `esp_driver_twai`）向けの Classic CAN（標準 11bit ID 専用）ライブラリです。
+ESP-IDF（新 TWAI ドライバ `esp_driver_twai`）向けの Classic CAN（標準 11bit ID 専用・リアルタイム即配信）ライブラリです。
 送信側 ESP32 向けの `CAN_send` と、受信側 ESP32 向けの `CAN_receive` の 2 つの独立コンポーネントで構成されています。
 
 ## 主な特徴
 
 - **標準 11bit ID 専用**（`0x000` 〜 `0x7FF`、最大 8 バイト）。拡張 29bit ID は使用しません（送信時はエラー返却、受信時は必ず除外）。
+- **リアルタイム・待機なし（非ブロッキング）設計**:
+  - 送信・受信 API はすべてタイムアウト待ちなし（`0 ms`）で即座に返却。
+  - `CAN_send` はデフォルトでシングルショット（`fail_retry_cnt = 0`）設定のため、相手不在時でもリトライで詰まらず、古いデータがキューに溜まりません。
+  - `CAN_receive` はデフォルトでキュー満杯時に最古フレームを破棄して最新フレームを保持します（`overwrite_on_full = true`）。
 - **`CAN_send`**:
-  - 単一フレーム送信（`can_send_frame` / `can_send_data`）
-  - **複数 ID への一括送信**（`can_send_multi` — 各 ID ごとに異なるデータ・データ長を配列で渡してまとめて送信）
+  - 単一フレーム即送信（`can_send_frame` / `can_send_data`）
+  - **複数 ID への一括即送信**（`can_send_multi` — 各 ID ごとに異なるデータ・データ長を配列で渡してまとめて即投入）
   - 内部送信スロットプール（ISR で自動返却）により、呼び出し元バッファのライフタイムを気にせず安全に送信可能
 - **`CAN_receive`**:
   - **全標準 ID / 単一 ID（マスク対応）/ Dual ID（マスク対応）** フィルタをサポート
-  - 内部 FreeRTOS キュー方式（`can_receive_read`）により、通常タスク内から安全に受信データを取得可能
+  - 内部 FreeRTOS キュー方式（`can_receive_read`）により、通常タスク内から待機なしで安全に取得可能
   - 実行中のフィルタ再設定（`can_receive_reconfig_filter`）に対応
 
 ---
@@ -40,20 +44,20 @@ can_send_config_t cfg = CAN_SEND_CONFIG_DEFAULT(GPIO_NUM_4, GPIO_NUM_5, 500000);
 can_send_handle_t tx = NULL;
 ESP_ERROR_CHECK(can_send_init(&cfg, &tx));
 
-// 複数 ID にそれぞれ別データをまとめて送信
+// 複数 ID にそれぞれ別データをまとめて即送信（待機なし）
 can_send_frame_t frames[] = {
     { .id = 0x101, .data = { 0x01, 0x02, 0x03, 0x04 }, .len = 4 },
     { .id = 0x102, .data = { 0xAA, 0xBB },             .len = 2 },
     { .id = 0x200, .data = { 0xFF },                   .len = 1 },
 };
+can_send_multi(tx, frames, 3);
 
-ESP_ERROR_CHECK(can_send_multi(tx, frames, 3, 100));
-ESP_ERROR_CHECK(can_send_wait_all_done(tx, 100));
-
-// 単一フレーム送信（簡易関数）
+// 単一フレーム即送信（簡易関数）
 uint8_t payload[2] = { 0x12, 0x34 };
-ESP_ERROR_CHECK(can_send_data(tx, 0x101, payload, sizeof(payload), 100));
+can_send_data(tx, 0x101, payload, sizeof(payload));
 ```
+
+※ 1 回で送るフレーム数がデフォルトの `16` 件を超える場合は、`cfg.tx_queue_depth` を送信件数以上に増やしてください。
 
 ### 2. 受信側（`CAN_receive`）
 
@@ -75,8 +79,9 @@ cfg.filter = (can_receive_filter_config_t)CAN_RECEIVE_FILTER_CONFIG_DUAL_ID(0x10
 can_receive_handle_t rx = NULL;
 ESP_ERROR_CHECK(can_receive_init(&cfg, &rx));
 
+// 届いているフレームを待機なしで取り出す（空なら ESP_ERR_NOT_FOUND を即返却）
 can_receive_frame_t frame = {0};
-if (can_receive_read(rx, &frame, 1000) == ESP_OK) {
+while (can_receive_read(rx, &frame) == ESP_OK) {
     // frame.id (0x000〜0x7FF), frame.len (0〜8), frame.data[0..7]
 }
 ```

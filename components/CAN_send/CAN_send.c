@@ -9,7 +9,6 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
-#include "freertos/task.h"
 
 static const char *TAG = "CAN_send";
 
@@ -81,32 +80,9 @@ static esp_err_t validate_frame(const can_send_frame_t *frame)
     return ESP_OK;
 }
 
-static TickType_t ms_to_ticks(int timeout_ms)
-{
-    if (timeout_ms < 0) {
-        return portMAX_DELAY;
-    }
-    if (timeout_ms == 0) {
-        return 0;
-    }
-    return pdMS_TO_TICKS((uint32_t)timeout_ms);
-}
-
-static int ticks_to_ms(TickType_t ticks, bool infinite)
-{
-    if (infinite) {
-        return -1;
-    }
-    if (ticks == 0) {
-        return 0;
-    }
-    uint32_t ms = pdTICKS_TO_MS(ticks);
-    return (ms == 0) ? 1 : (int)ms;
-}
-
 /**
  * Bus-Off 発生時にハードウェア内送信中だったスロットが on_tx_done 経由で返却されない場合がある。
- * TXミューテックス保持中かつドライバが完全にアイドルであれば全スロットを安全に再構築する。
+ * TXミューテックス保持中かつドライバが完全にアイドルであれば全スロットを非ブロッキングで再構築する。
  */
 static void reclaim_slots_if_driver_idle(struct can_send_ctx_s *ctx)
 {
@@ -122,26 +98,16 @@ static void reclaim_slots_if_driver_idle(struct can_send_ctx_s *ctx)
     }
 }
 
-static esp_err_t enqueue_single_frame_locked(struct can_send_ctx_s *ctx,
-                                             const can_send_frame_t *frame,
-                                             bool infinite,
-                                             TimeOut_t *timeout_state,
-                                             TickType_t *ticks_remaining)
+static esp_err_t enqueue_single_frame_nowait_locked(struct can_send_ctx_s *ctx,
+                                                    const can_send_frame_t *frame)
 {
     if (uxQueueMessagesWaiting(ctx->free_slot_queue) == 0) {
         reclaim_slots_if_driver_idle(ctx);
     }
 
-    TickType_t wait_ticks = infinite ? portMAX_DELAY : *ticks_remaining;
     can_send_slot_t *slot = NULL;
-    if (xQueueReceive(ctx->free_slot_queue, &slot, wait_ticks) != pdTRUE) {
+    if (xQueueReceive(ctx->free_slot_queue, &slot, 0) != pdTRUE) {
         return ESP_ERR_TIMEOUT;
-    }
-
-    if (!infinite) {
-        if (xTaskCheckForTimeOut(timeout_state, ticks_remaining) == pdTRUE) {
-            *ticks_remaining = 0;
-        }
     }
 
     memset(&slot->twai_frame, 0, sizeof(slot->twai_frame));
@@ -161,18 +127,12 @@ static esp_err_t enqueue_single_frame_locked(struct can_send_ctx_s *ctx,
         slot->twai_frame.buffer_len = 0;
     }
 
-    int tx_timeout_ms = ticks_to_ms(*ticks_remaining, infinite);
-    esp_err_t err = twai_node_transmit(ctx->node, &slot->twai_frame, tx_timeout_ms);
+    /* タイムアウト 0ms で即投入（待機なし） */
+    esp_err_t err = twai_node_transmit(ctx->node, &slot->twai_frame, 0);
     if (err != ESP_OK) {
-        /* ドライバへ投入失敗したため即座にスロットを返却 */
+        /* 投入失敗したため即座にスロットを返却 */
         xQueueSend(ctx->free_slot_queue, &slot, 0);
         return err;
-    }
-
-    if (!infinite) {
-        if (xTaskCheckForTimeOut(timeout_state, ticks_remaining) == pdTRUE) {
-            *ticks_remaining = 0;
-        }
     }
 
     return ESP_OK;
@@ -269,13 +229,13 @@ esp_err_t can_send_deinit(can_send_handle_t handle)
     return ESP_OK;
 }
 
-esp_err_t can_send_frame(can_send_handle_t handle, const can_send_frame_t *frame, int timeout_ms)
+esp_err_t can_send_frame(can_send_handle_t handle, const can_send_frame_t *frame)
 {
     ESP_RETURN_ON_FALSE(handle != NULL && frame != NULL, ESP_ERR_INVALID_ARG, TAG, "handle or frame is NULL");
-    return can_send_multi(handle, frame, 1, timeout_ms);
+    return can_send_multi(handle, frame, 1);
 }
 
-esp_err_t can_send_data(can_send_handle_t handle, uint16_t id, const uint8_t *data, uint8_t len, int timeout_ms)
+esp_err_t can_send_data(can_send_handle_t handle, uint16_t id, const uint8_t *data, uint8_t len)
 {
     ESP_RETURN_ON_FALSE(handle != NULL, ESP_ERR_INVALID_ARG, TAG, "handle is NULL");
     ESP_RETURN_ON_FALSE(len <= CAN_SEND_MAX_DATA_LEN, ESP_ERR_INVALID_ARG, TAG, "len > 8");
@@ -290,10 +250,10 @@ esp_err_t can_send_data(can_send_handle_t handle, uint16_t id, const uint8_t *da
     if (len > 0) {
         memcpy(frame.data, data, len);
     }
-    return can_send_multi(handle, &frame, 1, timeout_ms);
+    return can_send_multi(handle, &frame, 1);
 }
 
-esp_err_t can_send_multi(can_send_handle_t handle, const can_send_frame_t *frames, size_t count, int timeout_ms)
+esp_err_t can_send_multi(can_send_handle_t handle, const can_send_frame_t *frames, size_t count)
 {
     ESP_RETURN_ON_FALSE(handle != NULL && frames != NULL && count > 0,
                         ESP_ERR_INVALID_ARG, TAG, "Invalid arguments");
@@ -303,24 +263,13 @@ esp_err_t can_send_multi(can_send_handle_t handle, const can_send_frame_t *frame
         ESP_RETURN_ON_ERROR(validate_frame(&frames[i]), TAG, "Frame[%u] validation failed", (unsigned)i);
     }
 
-    const bool infinite = (timeout_ms < 0);
-    TimeOut_t timeout_state;
-    TickType_t ticks_remaining = ms_to_ticks(timeout_ms);
-    if (!infinite) {
-        vTaskSetTimeOutState(&timeout_state);
-    }
-
-    if (xSemaphoreTake(handle->tx_mutex, infinite ? portMAX_DELAY : ticks_remaining) != pdTRUE) {
+    if (xSemaphoreTake(handle->tx_mutex, 0) != pdTRUE) {
         return ESP_ERR_TIMEOUT;
-    }
-
-    if (!infinite && xTaskCheckForTimeOut(&timeout_state, &ticks_remaining) == pdTRUE) {
-        ticks_remaining = 0;
     }
 
     esp_err_t ret = ESP_OK;
     for (size_t i = 0; i < count; i++) {
-        ret = enqueue_single_frame_locked(handle, &frames[i], infinite, &timeout_state, &ticks_remaining);
+        ret = enqueue_single_frame_nowait_locked(handle, &frames[i]);
         if (ret != ESP_OK) {
             break;
         }
@@ -328,20 +277,6 @@ esp_err_t can_send_multi(can_send_handle_t handle, const can_send_frame_t *frame
 
     xSemaphoreGive(handle->tx_mutex);
     return ret;
-}
-
-esp_err_t can_send_wait_all_done(can_send_handle_t handle, int timeout_ms)
-{
-    ESP_RETURN_ON_FALSE(handle != NULL, ESP_ERR_INVALID_ARG, TAG, "handle is NULL");
-
-    esp_err_t err = twai_node_transmit_wait_all_done(handle->node, timeout_ms);
-    if (err == ESP_OK) {
-        if (xSemaphoreTake(handle->tx_mutex, 0) == pdTRUE) {
-            reclaim_slots_if_driver_idle(handle);
-            xSemaphoreGive(handle->tx_mutex);
-        }
-    }
-    return err;
 }
 
 esp_err_t can_send_recover(can_send_handle_t handle)
