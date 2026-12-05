@@ -17,7 +17,7 @@ extern "C" {
 /** Classic CAN の最大データ長（バイト） */
 #define CAN_SEND_MAX_DATA_LEN           (8U)
 
-/** デフォルトの送信キュー深さ */
+/** デフォルトの送信キュー深さ（一度に can_send_multi で送る最大件数以上に設定） */
 #define CAN_SEND_DEFAULT_TX_QUEUE_DEPTH (16U)
 
 /** CAN送信ハンドル */
@@ -31,20 +31,21 @@ typedef struct {
     gpio_num_t rx_gpio;         /**< TWAI RX GPIOピン */
     uint32_t bitrate;           /**< バス通信速度 [bps] (例: 500000, 1000000) */
     uint32_t tx_queue_depth;    /**< 送信キュー深さ (0指定時は CAN_SEND_DEFAULT_TX_QUEUE_DEPTH) */
-    int8_t fail_retry_cnt;      /**< 送信失敗時リトライ回数 (-1: 無限リトライ / 0: シングルショット / 1〜15: 回数制限) */
+    int8_t fail_retry_cnt;      /**< 送信失敗時リトライ回数 (0: シングルショット即配信[推奨] / -1: 無限リトライ / 1〜15: 回数制限) */
     bool enable_self_test;      /**< セルフテストモード (ACK不要・単体テスト用) */
     bool enable_loopback;       /**< ループバックモード (自分の送信フレームを受信) */
 } can_send_config_t;
 
 /**
- * @brief 推奨デフォルト設定マクロ
+ * @brief リアルタイム即配信向けデフォルト設定マクロ
+ *        - fail_retry_cnt = 0（シングルショット：ACK不在でも再送で詰まらず古いデータを溜めない）
  */
 #define CAN_SEND_CONFIG_DEFAULT(tx_pin, rx_pin, bus_bitrate) { \
     .tx_gpio = (tx_pin),                                       \
     .rx_gpio = (rx_pin),                                       \
     .bitrate = (bus_bitrate),                                  \
     .tx_queue_depth = CAN_SEND_DEFAULT_TX_QUEUE_DEPTH,         \
-    .fail_retry_cnt = -1,                                      \
+    .fail_retry_cnt = 0,                                       \
     .enable_self_test = false,                                 \
     .enable_loopback = false,                                  \
 }
@@ -95,64 +96,48 @@ esp_err_t can_send_init(const can_send_config_t *config, can_send_handle_t *out_
 esp_err_t can_send_deinit(can_send_handle_t handle);
 
 /**
- * @brief 標準IDフレームを1件送信キューに投入する
+ * @brief 標準IDフレームを1件、即座に送信キューへ投入する（非ブロッキング・待機なし）
  *
  * @note 拡張ID（id > 0x7FF）や 8バイトを超えるデータ長は ESP_ERR_INVALID_ARG を返します。
- *       データはライブラリ内部の送信プールへコピーされるため、呼び出し元のバッファは即座に破棄・上書き可能です。
+ *       データは内部送信プールへコピーされるため、呼び出し元のバッファは即座に破棄・上書き可能です。
  *
- * @param[in] handle     CAN送信ハンドル
- * @param[in] frame      送信フレーム
- * @param[in] timeout_ms キュー空き待ちタイムアウト [ms] (0: 非ブロッキング, -1: 無制限待機)
+ * @param[in] handle CAN送信ハンドル
+ * @param[in] frame  送信フレーム
  * @return
  *      - ESP_OK: 送信キュー投入成功
  *      - ESP_ERR_INVALID_ARG: 引数・ID範囲・データ長不正
  *      - ESP_ERR_INVALID_STATE: Bus-Off 状態
- *      - ESP_ERR_TIMEOUT: タイムアウト
+ *      - ESP_ERR_TIMEOUT: 送信キュー満杯（待機せず即返却）
  */
-esp_err_t can_send_frame(can_send_handle_t handle, const can_send_frame_t *frame, int timeout_ms);
+esp_err_t can_send_frame(can_send_handle_t handle, const can_send_frame_t *frame);
 
 /**
- * @brief ID・データポインタ・データ長を指定して標準IDフレームを1件送信する簡易関数
+ * @brief ID・データポインタ・データ長を指定して標準IDフレームを1件即送信する簡易関数（非ブロッキング）
  *
- * @param[in] handle     CAN送信ハンドル
- * @param[in] id         標準11bit CAN ID (0x000 〜 0x7FF)
- * @param[in] data       送信データへのポインタ (len == 0 の場合は NULL 可)
- * @param[in] len        データ長 (0 〜 8)
- * @param[in] timeout_ms タイムアウト [ms] (0: 非ブロッキング, -1: 無制限待機)
+ * @param[in] handle CAN送信ハンドル
+ * @param[in] id     標準11bit CAN ID (0x000 〜 0x7FF)
+ * @param[in] data   送信データへのポインタ (len == 0 の場合は NULL 可)
+ * @param[in] len    データ長 (0 〜 8)
  * @return esp_err_t
  */
-esp_err_t can_send_data(can_send_handle_t handle, uint16_t id, const uint8_t *data, uint8_t len, int timeout_ms);
+esp_err_t can_send_data(can_send_handle_t handle, uint16_t id, const uint8_t *data, uint8_t len);
 
 /**
- * @brief 複数の異なる標準ID・データをまとめて一括送信キューに投入する
+ * @brief 複数の異なる標準ID・データをまとめて即座に送信キューへ投入する（非ブロッキング・待機なし）
  *
- * @note 送信開始前に全フレームの ID 範囲（<= 0x7FF）およびデータ長（<= 8）を事前検証します。
- *       配列要素数が tx_queue_depth を超える場合でも、送信完了したスロットを再利用しながら順次投入します。
- *       送信完了まで待ちたい場合は、本関数の後に can_send_wait_all_done() を呼び出してください。
+ * @note 投入前に全フレームの ID 範囲（<= 0x7FF）およびデータ長（<= 8）を事前検証します。
+ *       tx_queue_depth は一度に送るフレーム数以上に設定してください。
  *
- * @param[in] handle     CAN送信ハンドル
- * @param[in] frames     送信フレーム配列 (各要素に個別の ID・データ・長さを指定)
- * @param[in] count      配列のフレーム数 (1以上)
- * @param[in] timeout_ms 全フレーム投入の合計タイムアウト [ms] (0: 非ブロッキング, -1: 無制限待機)
+ * @param[in] handle CAN送信ハンドル
+ * @param[in] frames 送信フレーム配列 (各要素に個別の ID・データ・長さを指定)
+ * @param[in] count  配列のフレーム数 (1以上)
  * @return
  *      - ESP_OK: 全フレーム投入成功
  *      - ESP_ERR_INVALID_ARG: 引数・ID範囲・データ長不正
  *      - ESP_ERR_INVALID_STATE: Bus-Off 状態
- *      - ESP_ERR_TIMEOUT: タイムアウト
+ *      - ESP_ERR_TIMEOUT: 送信キュー満杯（待機せず即返却）
  */
-esp_err_t can_send_multi(can_send_handle_t handle, const can_send_frame_t *frames, size_t count, int timeout_ms);
-
-/**
- * @brief 投入済みの全フレームの送信完了を待機する
- *
- * @param[in] handle     CAN送信ハンドル
- * @param[in] timeout_ms 待機タイムアウト [ms] (0: 即時確認, -1: 無制限待機)
- * @return
- *      - ESP_OK: 全フレーム送信完了
- *      - ESP_ERR_INVALID_STATE: Bus-Off 状態
- *      - ESP_ERR_TIMEOUT: タイムアウト
- */
-esp_err_t can_send_wait_all_done(can_send_handle_t handle, int timeout_ms);
+esp_err_t can_send_multi(can_send_handle_t handle, const can_send_frame_t *frames, size_t count);
 
 /**
  * @brief Bus-Off 状態からの復帰処理を開始する
