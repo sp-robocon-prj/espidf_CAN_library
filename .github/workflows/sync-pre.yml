@@ -29,10 +29,10 @@ jobs:
           DEV_SHA="$(git rev-parse --short HEAD)"
           DEV_SUBJECT="$(git log -1 --pretty=%s)"
 
-          # 配布対象を一時ディレクトリへ退避（components/配下の全コンポーネント + 付属ファイル）
+          # 配布対象を一時ディレクトリへ退避（components/CAN/ 配下をルート直下へ展開 + 付属ファイル）
           DIST_DIR="$(mktemp -d)"
-          if [ -d components ]; then
-            cp -a components/. "$DIST_DIR/"
+          if [ -d components/CAN ]; then
+            cp -a components/CAN/. "$DIST_DIR/"
           fi
           for f in README.md .gitignore LICENSE; do
             if [ -f "$f" ]; then

@@ -1,32 +1,34 @@
 # espidf_CAN_library
 
-ESP-IDF（新 TWAI ドライバ `esp_driver_twai`）向けの Classic CAN（標準 11bit ID 専用・リアルタイム即配信）ライブラリです。
-送信側 ESP32 向けの `CAN_send` と、受信側 ESP32 向けの `CAN_receive` の 2 つの独立コンポーネントで構成されています。
+ESP-IDF（新 TWAI ドライバ `esp_driver_twai`）向けの **送受信統合 Classic CAN（標準 11bit ID 専用・リアルタイム即配信）** ライブラリです。
+1 つのコンポーネント（`CAN.h`）・1 つのハンドル（`can_handle_t`）で、**送信専用・受信専用・送受信両用（全二重）** のどの基板にも対応します。
 
 ## 主な特徴
 
+- **1 コンポーネント・1 ヘッダ統合 (`#include "CAN.h"`)**:
+  - 同一 ESP32 上で `can_send_*()` と `can_receive_read()` を同時に使用可能（ハードウェア TWAI ノードを共有）。
+  - 配布ブランチ（`main` / `pre`）はリポジトリ直下に `CMakeLists.txt` / `CAN.c` / `include/CAN.h` を配置しているため、`idf_component.yml` での `path:` 指定は不要です。
 - **標準 11bit ID 専用**（`0x000` 〜 `0x7FF`、最大 8 バイト）。拡張 29bit ID は使用しません（送信時はエラー返却、受信時は必ず除外）。
 - **リアルタイム・待機なし（非ブロッキング）設計**:
-  - 送信・受信 API はすべてタイムアウト待ちなし（`0 ms`）で即座に返却。
-  - `CAN_send` はデフォルトでシングルショット（`fail_retry_cnt = 0`）設定のため、相手不在時でもリトライで詰まらず、古いデータがキューに溜まりません。
-  - `CAN_receive` はデフォルトでキュー満杯時に最古フレームを破棄して最新フレームを保持します（`overwrite_on_full = true`）。
-- **`CAN_send`**:
+  - 全送信・受信 API はタイムアウト待ちなし（`0 ms`）で即返却。
+  - デフォルトでシングルショット（`fail_retry_cnt = 0`）設定（複数台同時送信でアービトレーション再送をしたい場合は `cfg.fail_retry_cnt = -1` に変更可能）。
+  - 受信キュー満杯時は最古フレームを破棄して最新フレームを保持（`overwrite_on_full = true`）。
+- **送信機能**:
   - 単一フレーム即送信（`can_send_frame` / `can_send_data`）
-  - **複数 ID への一括即送信**（`can_send_multi` — 各 ID ごとに異なるデータ・データ長を配列で渡してまとめて即投入）
-  - 内部送信スロットプール（ISR で自動返却）により、呼び出し元バッファのライフタイムを気にせず安全に送信可能
-- **`CAN_receive`**:
-  - **全標準 ID / 単一 ID（マスク対応）/ Dual ID（マスク対応）** フィルタをサポート
-  - 内部 FreeRTOS キュー方式（`can_receive_read`）により、通常タスク内から待機なしで安全に取得可能
-  - 実行中のフィルタ再設定（`can_receive_reconfig_filter`）に対応
+  - **複数 ID への一括即送信**（`can_send_multi` — 事前検証により空き不足時は部分送信せず即 `ESP_ERR_TIMEOUT`）
+- **受信機能**:
+  - **全標準 ID / 単一 ID（マスク対応）/ Dual ID（マスク対応）/ 受信無効** フィルタをサポート
+  - 内部 FreeRTOS キュー方式（`can_receive_read`）で通常タスクから安全に取得可能
+  - 実行中のフィルタ再設定（`can_reconfig_filter`）に対応
 
 ---
 
-## コンポーネント構成
+## 導入方法（`idf_component.yml`）
 
-```text
-components/
-├── CAN_send/       # 送信側コンポーネント（単体利用可能）
-└── CAN_receive/    # 受信側コンポーネント（単体利用可能）
+```yaml
+dependencies:
+  espidf_CAN_library:
+    git: https://github.com/sp-robocon-prj/espidf_CAN_library.git
 ```
 
 依存コンポーネント: `esp_driver_twai`（ESP-IDF v5.5 / v6.x 以降）
@@ -35,55 +37,51 @@ components/
 
 ## 使い方
 
-### 1. 送信側（`CAN_send`）
+### 1. 送受信両用（メイン基板・サブ基板共通）
 
 ```c
-#include "CAN_send.h"
+#include "CAN.h"
 
-can_send_config_t cfg = CAN_SEND_CONFIG_DEFAULT(GPIO_NUM_4, GPIO_NUM_5, 500000);
-can_send_handle_t tx = NULL;
-ESP_ERROR_CHECK(can_send_init(&cfg, &tx));
+can_config_t cfg = CAN_CONFIG_DEFAULT(GPIO_NUM_5, GPIO_NUM_4, 500000);
+
+// 受信フィルタを選択（用途に合わせて1つ指定）
+// 1) 全標準ID受信（デフォルト）
+// cfg.filter = (can_filter_config_t)CAN_FILTER_CONFIG_ACCEPT_ALL();
+// 2) 単一ID 完全一致
+// cfg.filter = (can_filter_config_t)CAN_FILTER_CONFIG_SINGLE_ID(0x101);
+// 3) Dual ID 完全一致（2つの標準IDを受信）
+cfg.filter = (can_filter_config_t)CAN_FILTER_CONFIG_DUAL_ID(0x101, 0x200);
+// 4) Dual ID マスク指定（1=一致必須, 0=任意）
+// cfg.filter = (can_filter_config_t)CAN_FILTER_CONFIG_DUAL_MASK(0x100, 0x7F0, 0x200, 0x7FF);
+// 5) 送信専用（RX 割り込みを止める）
+// cfg.filter = (can_filter_config_t)CAN_FILTER_CONFIG_NONE();
+
+// 複数台が同時に送信する構成でアービトレーション負け時に自動再送したい場合は -1 を指定
+// cfg.fail_retry_cnt = -1;
+
+can_handle_t can = NULL;
+ESP_ERROR_CHECK(can_init(&cfg, &can));
 
 // 複数 ID にそれぞれ別データをまとめて即送信（待機なし）
-can_send_frame_t frames[] = {
+can_frame_t tx_frames[] = {
     { .id = 0x101, .data = { 0x01, 0x02, 0x03, 0x04 }, .len = 4 },
     { .id = 0x102, .data = { 0xAA, 0xBB },             .len = 2 },
     { .id = 0x200, .data = { 0xFF },                   .len = 1 },
 };
-can_send_multi(tx, frames, 3);
+can_send_multi(can, tx_frames, 3);
 
 // 単一フレーム即送信（簡易関数）
 uint8_t payload[2] = { 0x12, 0x34 };
-can_send_data(tx, 0x101, payload, sizeof(payload));
-```
+can_send_data(can, 0x101, payload, sizeof(payload));
 
-※ 1 回で送るフレーム数がデフォルトの `16` 件を超える場合は、`cfg.tx_queue_depth` を送信件数以上に増やしてください。
-
-### 2. 受信側（`CAN_receive`）
-
-```c
-#include "CAN_receive.h"
-
-can_receive_config_t cfg = CAN_RECEIVE_CONFIG_DEFAULT(GPIO_NUM_4, GPIO_NUM_5, 500000);
-
-// フィルタ選択（いずれか1つを指定）
-// 1) 全標準ID受信（デフォルト）
-// cfg.filter = (can_receive_filter_config_t)CAN_RECEIVE_FILTER_CONFIG_ACCEPT_ALL();
-// 2) 単一ID 完全一致
-// cfg.filter = (can_receive_filter_config_t)CAN_RECEIVE_FILTER_CONFIG_SINGLE_ID(0x101);
-// 3) Dual ID 完全一致（2つの標準IDを受信）
-cfg.filter = (can_receive_filter_config_t)CAN_RECEIVE_FILTER_CONFIG_DUAL_ID(0x101, 0x200);
-// 4) Dual ID マスク指定（1=一致必須, 0=任意）
-// cfg.filter = (can_receive_filter_config_t)CAN_RECEIVE_FILTER_CONFIG_DUAL_MASK(0x100, 0x7F0, 0x200, 0x7FF);
-
-can_receive_handle_t rx = NULL;
-ESP_ERROR_CHECK(can_receive_init(&cfg, &rx));
-
-// 届いているフレームを待機なしで取り出す（空なら ESP_ERR_NOT_FOUND を即返却）
-can_receive_frame_t frame = {0};
-while (can_receive_read(rx, &frame) == ESP_OK) {
-    // frame.id (0x000〜0x7FF), frame.len (0〜8), frame.data[0..7]
+// 受信キューから待機なしで取り出す（1周期あたりの処理上限を設けて Watchdog を防止）
+can_frame_t rx_frame = {0};
+for (int i = 0; i < 32 && can_receive_read(can, &rx_frame) == ESP_OK; i++) {
+    // rx_frame.id (0x000〜0x7FF), rx_frame.len (0〜8), rx_frame.data[0..7]
 }
 ```
 
-> **注意**: 送信側と受信側の 2 台構成で CAN 通信する場合、受信側が ACK を返す必要があるため `listen_only` はデフォルトの `false` のまま使用し、TX/RX 両ピンを CAN トランシーバに接続してください。
+> **運用の注意点**
+> - 高速な受信ループ（10 ms 周期など）の中で毎フレーム `ESP_LOGI` / `printf` を出力すると UART0（115200 bps）が詰まって Watchdog が発動する原因になります。ログは間引いて出力してください。
+> - 1 回で送るフレーム数がデフォルトの `16` 件を超える場合は、`cfg.tx_queue_depth` を送信件数以上に増やしてください。
+> - 複数台のノードが同時に送信するバス構成では、アービトレーション負けによるフレーム欠損を防ぐため `cfg.fail_retry_cnt = -1` を推奨します（単一マスター送信＋相手不在時にキューを溜めたくない用途ではデフォルトの `0` が適しています）。
