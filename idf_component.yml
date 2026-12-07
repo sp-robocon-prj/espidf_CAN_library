@@ -9,3 +9,4 @@ files:
     - ".devcontainer/**/*"
     - ".vscode/**/*"
     - ".clangd"
+    - "*.code-workspace"
