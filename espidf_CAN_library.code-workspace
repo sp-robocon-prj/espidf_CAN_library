@@ -1,0 +1,14 @@
+{
+	"folders": [
+		{
+			"name": "Example: basic (Build Target)",
+			"path": "examples/basic"
+		},
+		{
+			"name": "Library (root)",
+			"path": "."
+		}
+	],
+	"settings": {
+		"C_Cpp.intelliSenseEngine": "disabled"}
+}
