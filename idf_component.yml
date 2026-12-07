@@ -1,0 +1,11 @@
+version: "1.0.0"
+description: "Classic CAN (11-bit standard ID, non-blocking) library for ESP-IDF esp_driver_twai"
+dependencies:
+  idf: ">=5.5.0"
+files:
+  exclude:
+    - "examples/**/*"
+    - ".github/**/*"
+    - ".devcontainer/**/*"
+    - ".vscode/**/*"
+    - ".clangd"
