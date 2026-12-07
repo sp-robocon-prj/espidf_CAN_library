@@ -7,7 +7,7 @@ ESP-IDF（新 TWAI ドライバ `esp_driver_twai`）向けの **送受信統合 
 
 - **1 コンポーネント・1 ヘッダ統合 (`#include "CAN.h"`)**:
   - 同一 ESP32 上で `can_send_*()` と `can_receive_read()` を同時に使用可能（ハードウェア TWAI ノードを共有）。
-  - 配布ブランチ（`main` / `pre`）はリポジトリ直下に `CMakeLists.txt` / `CAN.c` / `include/CAN.h` を配置しているため、`idf_component.yml` での `path:` 指定は不要です。
+  - リポジトリ直下に `CMakeLists.txt` / `CAN.c` / `include/CAN.h` を配置しているため、`idf_component.yml` での `path:` 指定は不要です（動作確認用プロジェクトは `examples/basic/` に配置）。
 - **標準 11bit ID 専用**（`0x000` 〜 `0x7FF`、最大 8 バイト）。拡張 29bit ID は使用しません（送信時はエラー返却、受信時は必ず除外）。
 - **リアルタイム・待機なし（非ブロッキング）設計**:
   - 全送信・受信 API はタイムアウト待ちなし（`0 ms`）で即返却。

@@ -10,6 +10,6 @@
     "clangd.arguments": [
       "--background-index",
       "--query-driver=**",
-      "--compile-commands-dir=c:\\Users\\takum\\Documents\\GitHub\\espidf_CAN_library\\build"
+      "--compile-commands-dir=${workspaceFolder}/examples/basic/build"
     ]
 }
