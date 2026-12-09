@@ -530,13 +530,26 @@ esp_err_t can_send_multi(can_handle_t handle, const can_frame_t *frames, size_t 
     return ret;
 }
 
-esp_err_t can_receive_read(can_handle_t handle, can_frame_t *out_frame)
+esp_err_t can_receive_wait(can_handle_t handle, can_frame_t *out_frame, uint32_t timeout_ms)
 {
     ESP_RETURN_ON_FALSE(handle != NULL && out_frame != NULL, ESP_ERR_INVALID_ARG, TAG, "Invalid arguments");
 
-    /* タイムアウト 0 で即取り出し（待機なし） */
-    if (xQueueReceive(handle->rx_queue, out_frame, 0) != pdTRUE) {
-        return ESP_ERR_NOT_FOUND;
+    TickType_t wait_ticks;
+    if (timeout_ms == 0U) {
+        wait_ticks = 0;
+    } else if (timeout_ms == CAN_WAIT_FOREVER) {
+        wait_ticks = portMAX_DELAY;
+    } else {
+        uint64_t ticks64 = ((uint64_t)timeout_ms * (uint64_t)configTICK_RATE_HZ + 999ULL) / 1000ULL;
+        if (ticks64 >= (uint64_t)portMAX_DELAY) {
+            wait_ticks = portMAX_DELAY - 1;
+        } else {
+            wait_ticks = (TickType_t)ticks64;
+        }
+    }
+
+    if (xQueueReceive(handle->rx_queue, out_frame, wait_ticks) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
     }
     return ESP_OK;
 }

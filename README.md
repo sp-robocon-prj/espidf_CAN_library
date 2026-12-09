@@ -6,11 +6,12 @@ ESP-IDF（新 TWAI ドライバ `esp_driver_twai`）向けの **送受信統合 
 ## 主な特徴
 
 - **1 コンポーネント・1 ヘッダ統合 (`#include "CAN.h"`)**:
-  - 同一 ESP32 上で `can_send_*()` と `can_receive_read()` を同時に使用可能（ハードウェア TWAI ノードを共有）。
+  - 同一 ESP32 上で `can_send_*()` と `can_receive_wait()` を同時に使用可能（ハードウェア TWAI ノードを共有）。
   - リポジトリ直下に `CMakeLists.txt` / `CAN.c` / `include/CAN.h` を配置しているため、`idf_component.yml` での `path:` 指定は不要です（動作確認用プロジェクトは `examples/basic/` に配置）。
 - **標準 11bit ID 専用**（`0x000` 〜 `0x7FF`、最大 8 バイト）。拡張 29bit ID は使用しません（送信時はエラー返却、受信時は必ず除外）。
-- **リアルタイム・待機なし（非ブロッキング）設計**:
-  - 全送信・受信 API はタイムアウト待ちなし（`0 ms`）で即返却。
+- **リアルタイム設計**:
+  - 全送信 API はタイムアウト待ちなし（`0 ms`）で即返却。
+  - 受信 API（`can_receive_wait`）は待機時間指定に対応し、`CAN_WAIT_FOREVER` で受信即起床のイベント駆動、`0` で非ブロッキング即取り出しが可能。
   - デフォルトでシングルショット（`fail_retry_cnt = 0`）設定（複数台同時送信でアービトレーション再送をしたい場合は `cfg.fail_retry_cnt = -1` に変更可能）。
   - 受信キュー満杯時は最古フレームを破棄して最新フレームを保持（`overwrite_on_full = true`）。
 - **送信機能**:
@@ -18,7 +19,7 @@ ESP-IDF（新 TWAI ドライバ `esp_driver_twai`）向けの **送受信統合 
   - **複数 ID への一括即送信**（`can_send_multi` — 事前検証により空き不足時は部分送信せず即 `ESP_ERR_TIMEOUT`）
 - **受信機能**:
   - **全標準 ID / 単一 ID（マスク対応）/ Dual ID（マスク対応）/ 受信無効** フィルタをサポート
-  - 内部 FreeRTOS キュー方式（`can_receive_read`）で通常タスクから安全に取得可能
+  - 内部 FreeRTOS キュー方式（`can_receive_wait`）で通常タスクから安全にイベント駆動／非ブロッキング取得が可能
   - 実行中のフィルタ再設定（`can_reconfig_filter`）に対応
 
 ---
@@ -74,11 +75,14 @@ can_send_multi(can, tx_frames, 3);
 uint8_t payload[2] = { 0x12, 0x34 };
 can_send_data(can, 0x101, payload, sizeof(payload));
 
-// 受信キューから待機なしで取り出す（1周期あたりの処理上限を設けて Watchdog を防止）
+// 受信専用タスクでイベント駆動受信（フレーム到着までスリープ待機し、届いたら即起床）
 can_frame_t rx_frame = {0};
-for (int i = 0; i < 32 && can_receive_read(can, &rx_frame) == ESP_OK; i++) {
+if (can_receive_wait(can, &rx_frame, CAN_WAIT_FOREVER) == ESP_OK) {
     // rx_frame.id (0x000〜0x7FF), rx_frame.len (0〜8), rx_frame.data[0..7]
 }
+
+// ※ 周期ループ内で待たずに取り出したい場合は timeout_ms = 0 を指定
+// for (int i = 0; i < 32 && can_receive_wait(can, &rx_frame, 0) == ESP_OK; i++) { ... }
 ```
 
 > **運用の注意点**
