@@ -5,8 +5,8 @@
 #include "CAN.h"
 
 /**
- * 0: 送受信両用デモ（複数ID 0x101, 0x102, 0x200 を10ms周期で送信しつつ、Dual ID 0x301 & 0x302 を受信）
- * 1: 受信側デモ（Dual ID フィルタ: 0x101 & 0x200 を10ms周期で受信）
+ * 0: 送受信両用デモ（複数ID 0x101, 0x102, 0x200 を10ms周期で送信しつつ、別タスクで Dual ID 0x301 & 0x302 をイベント駆動受信）
+ * 1: 受信側デモ（別タスクで Dual ID フィルタ: 0x101 & 0x200 をイベント駆動受信）
  * 2: 送信専用デモ（受信無効フィルタで 0x101, 0x102, 0x200 を10ms周期で一括即送信）
  */
 #ifndef APP_ROLE
@@ -39,6 +39,28 @@
 
 static const char *TAG = "can_demo";
 
+#if APP_ROLE == 0 || APP_ROLE == 1
+static portMUX_TYPE s_rx_mux = portMUX_INITIALIZER_UNLOCKED;
+static can_frame_t s_last_rx = {0};
+static bool s_has_rx = false;
+
+static void can_rx_task(void *arg)
+{
+    can_handle_t can = (can_handle_t)arg;
+    can_frame_t rx_frame = {0};
+
+    while (1) {
+        /* フレーム到着までスリープ待機し、到着直後に即起床して処理する */
+        if (can_receive_wait(can, &rx_frame, CAN_WAIT_FOREVER) == ESP_OK) {
+            taskENTER_CRITICAL(&s_rx_mux);
+            s_last_rx = rx_frame;
+            s_has_rx = true;
+            taskEXIT_CRITICAL(&s_rx_mux);
+        }
+    }
+}
+#endif
+
 void app_main(void)
 {
     can_config_t cfg = CAN_CONFIG_DEFAULT(CAN_TX_GPIO, CAN_RX_GPIO, CAN_BITRATE_BPS);
@@ -62,11 +84,13 @@ void app_main(void)
     ESP_ERROR_CHECK(can_init(&cfg, &can));
     ESP_LOGI(TAG, "[%s] init OK (TX=%d, RX=%d, %d bps)", role_name, CAN_TX_GPIO, CAN_RX_GPIO, CAN_BITRATE_BPS);
 
+#if APP_ROLE == 0 || APP_ROLE == 1
+    BaseType_t rx_task_ok = xTaskCreate(can_rx_task, "can_rx_task", 3072, (void *)can, 5, NULL);
+    ESP_ERROR_CHECK(rx_task_ok == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
+#endif
+
     uint8_t seq = 0;
     uint32_t tick_cnt = 0;
-    can_frame_t rx_frame = {0};
-    can_frame_t last_rx = {0};
-    bool has_rx = false;
 
     while (1) {
 #if APP_ROLE == 0 || APP_ROLE == 2
@@ -95,18 +119,18 @@ void app_main(void)
         }
 #endif
 
-#if APP_ROLE == 0 || APP_ROLE == 1
-        /* 1周期あたりの最大読み出し回数に上限を設けて Watchdog を防止 */
-        for (int i = 0; i < 32 && can_receive_read(can, &rx_frame) == ESP_OK; i++) {
-            last_rx = rx_frame;
-            has_rx = true;
-        }
-#endif
-
         /* UART 詰まりによる Watchdog を防ぐためログは 500ms ごとに間引いて出力 */
         if ((tick_cnt % 50) == 0) {
             can_status_t st = {0};
             if (can_get_status(can, &st) == ESP_OK) {
+                can_frame_t last_rx = {0};
+                bool has_rx = false;
+#if APP_ROLE == 0 || APP_ROLE == 1
+                taskENTER_CRITICAL(&s_rx_mux);
+                last_rx = s_last_rx;
+                has_rx = s_has_rx;
+                taskEXIT_CRITICAL(&s_rx_mux);
+#endif
                 if (has_rx) {
                     ESP_LOGI(TAG, "[%s] tx_ok=%lu rx=%lu drop=%lu err=%lu st=%d | last RX ID=0x%03X len=%u [%02X %02X %02X %02X]",
                              role_name,

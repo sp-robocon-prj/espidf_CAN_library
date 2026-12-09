@@ -26,6 +26,9 @@ extern "C" {
 /** デフォルトの受信キュー深さ */
 #define CAN_DEFAULT_RX_QUEUE_DEPTH  (32U)
 
+/** 受信待機で無期限スリープ待機するためのタイムアウト指定値 */
+#define CAN_WAIT_FOREVER            (UINT32_MAX)
+
 /** 統合CANノードハンドル（1ハンドルで送信・受信・送受信両用に対応） */
 typedef struct can_ctx_s *can_handle_t;
 
@@ -192,6 +195,8 @@ esp_err_t can_init(const can_config_t *config, can_handle_t *out_handle);
 /**
  * @brief CANノードを停止してリソースを解放する
  *
+ * @note can_receive_wait() で待機中のタスクがある場合は、先に待機タスクを終了してから呼び出してください。
+ *
  * @param[in] handle CANハンドル
  * @return ESP_OK: 成功 / ESP_ERR_INVALID_ARG: 不正なハンドル
  */
@@ -245,16 +250,21 @@ esp_err_t can_send_data(can_handle_t handle, uint16_t id, const uint8_t *data, u
 esp_err_t can_send_multi(can_handle_t handle, const can_frame_t *frames, size_t count);
 
 /**
- * @brief 受信キューから標準IDフレームを1件即座に取り出す（非ブロッキング・待機なし）
+ * @brief 受信キューから標準IDフレームを1件取り出す（タイムアウト指定待機対応）
  *
- * @param[in]  handle    CANハンドル
- * @param[out] out_frame 受信フレームの格納先
+ * @note timeout_ms に CAN_WAIT_FOREVER を指定するとフレーム到着までスリープ待機し、
+ *       到着直後に起床して即返却します（受信専用タスクでのイベント駆動向け）。
+ *       timeout_ms に 0 を指定すると待機せず即座に返却します（非ブロッキング）。
+ *
+ * @param[in]  handle     CANハンドル
+ * @param[out] out_frame  受信フレームの格納先
+ * @param[in]  timeout_ms 最大待機時間 [ms] (0: 待機なし / CAN_WAIT_FOREVER: 無期限待機)
  * @return
  *      - ESP_OK: 受信フレームを取得
- *      - ESP_ERR_NOT_FOUND: 未読フレームなし（待機せず即返却）
+ *      - ESP_ERR_TIMEOUT: タイムアウト（未読フレームなし）
  *      - ESP_ERR_INVALID_ARG: 引数不正
  */
-esp_err_t can_receive_read(can_handle_t handle, can_frame_t *out_frame);
+esp_err_t can_receive_wait(can_handle_t handle, can_frame_t *out_frame, uint32_t timeout_ms);
 
 /**
  * @brief 受信キュー内の未読フレームをすべて破棄する
