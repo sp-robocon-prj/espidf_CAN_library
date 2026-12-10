@@ -26,11 +26,16 @@ ESP-IDF（新 TWAI ドライバ `esp_driver_twai`）向けの **送受信統合 
 
 ## 導入方法（`idf_component.yml`）
 
+`version` にリリース済みの Git タグを指定してバージョンを固定して導入してください（利用可能なバージョンは [Releases](https://github.com/sp-robocon-prj/espidf_CAN_library/releases) を参照）。
+
 ```yaml
 dependencies:
   espidf_CAN_library:
     git: https://github.com/sp-robocon-prj/espidf_CAN_library.git
+    version: "v1.0.0"
 ```
+
+> `version` を省略した場合はデフォルトブランチ（`main`）の最新が取得されます。バージョンを切り替える際は `version` のタグを変更してビルド（または `idf.py reconfigure`）してください。
 
 依存コンポーネント: `esp_driver_twai`（ESP-IDF v5.5 / v6.x 以降）
 
