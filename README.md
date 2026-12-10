@@ -12,7 +12,7 @@ ESP-IDF（新 TWAI ドライバ `esp_driver_twai`）向けの **送受信統合 
 - **リアルタイム設計**:
   - 全送信 API はタイムアウト待ちなし（`0 ms`）で即返却。
   - 受信 API（`can_receive_wait`）は待機時間指定に対応し、`CAN_WAIT_FOREVER` で受信即起床のイベント駆動、`0` で非ブロッキング即取り出しが可能。
-  - デフォルトでシングルショット（`fail_retry_cnt = 0`）設定（複数台同時送信でアービトレーション再送をしたい場合は `cfg.fail_retry_cnt = -1` に変更可能）。
+  - デフォルトで自動リトライ（`fail_retry_cnt = -1`）設定。複数台同時送信でアービトレーション負けしてもハードウェアが自動再送します（相手不在時のキュー溜まりを抑えたい場合は `cfg.fail_retry_cnt = 0` や `3`〜`5` に変更可能）。
   - 受信キュー満杯時は最古フレームを破棄して最新フレームを保持（`overwrite_on_full = true`）。
 - **送信機能**:
   - 単一フレーム即送信（`can_send_frame` / `can_send_data` / `can_send_struct`）
@@ -62,8 +62,9 @@ cfg.filter = (can_filter_config_t)CAN_FILTER_CONFIG_DUAL_ID(0x101, 0x200);
 // 5) 送信専用（RX 割り込みを止める）
 // cfg.filter = (can_filter_config_t)CAN_FILTER_CONFIG_NONE();
 
-// 複数台が同時に送信する構成でアービトレーション負け時に自動再送したい場合は -1 を指定
-// cfg.fail_retry_cnt = -1;
+// デフォルトは fail_retry_cnt = -1（複数台同時送信時の自動リトライ有効・非ブロッキング）
+// 相手未接続時に送信キューを溜めたくない場合は 0（シングルショット）や 3〜5 に変更可能
+// cfg.fail_retry_cnt = 0;
 
 can_handle_t can = NULL;
 ESP_ERROR_CHECK(can_init(&cfg, &can));
@@ -175,4 +176,4 @@ if (can_receive_struct_wait(can, &rx_id, &rx_motor, CAN_WAIT_FOREVER) == ESP_OK)
 > **運用の注意点**
 > - 高速な受信ループ（10 ms 周期など）の中で毎フレーム `ESP_LOGI` / `printf` を出力すると UART0（115200 bps）が詰まって Watchdog が発動する原因になります。ログは間引いて出力してください。
 > - 1 回で送るフレーム数がデフォルトの `16` 件を超える場合は、`cfg.tx_queue_depth` を送信件数以上に増やしてください。
-> - 複数台のノードが同時に送信するバス構成では、アービトレーション負けによるフレーム欠損を防ぐため `cfg.fail_retry_cnt = -1` を推奨します（単一マスター送信＋相手不在時にキューを溜めたくない用途ではデフォルトの `0` が適しています）。
+> - デフォルトの `fail_retry_cnt = -1` では送信関数自体は非ブロッキングで即返却されますが、受信側（ACK を返す基板）が 1 台も接続されていない間は先頭フレームを再送し続けて送信キューが満杯（`ESP_ERR_TIMEOUT`）になります。相手未接続時のキュー溜まりを避けたい場合は `cfg.fail_retry_cnt = 0`（シングルショット）または `3`〜`5`（回数制限）に変更してください。

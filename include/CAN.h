@@ -151,7 +151,7 @@ typedef struct {
     uint32_t bitrate;           /**< バス通信速度 [bps] (例: 500000, 1000000) */
     uint32_t tx_queue_depth;    /**< 送信キュー深さ (0指定時は CAN_DEFAULT_TX_QUEUE_DEPTH) */
     uint32_t rx_queue_depth;    /**< 受信キュー深さ (0指定時は CAN_DEFAULT_RX_QUEUE_DEPTH) */
-    int8_t fail_retry_cnt;      /**< 送信失敗時リトライ回数 (0: シングルショット即配信[デフォルト] / -1: 自動リトライ / 1〜15: 回数制限) */
+    int8_t fail_retry_cnt;      /**< 送信失敗時リトライ回数 (-1: 自動リトライ[デフォルト] / 0: シングルショット / 1〜15: 回数制限) */
     can_filter_config_t filter; /**< 受信フィルタ設定 (全受信 / 単一ID / Dual ID / 受信無効) */
     bool overwrite_on_full;     /**< true: 受信キュー満杯時に最古フレームを破棄して最新保持[推奨] / false: 新規を破棄 */
     bool listen_only;           /**< true: Listen-Only (送信・ACK返送なし)。通常は false */
@@ -163,7 +163,7 @@ typedef struct {
 
 /**
  * @brief リアルタイム送受信向けデフォルト設定マクロ
- *        - fail_retry_cnt = 0（シングルショット即配信。複数台同時送信時のアービトレーション再送が必要な場合は -1 に変更可）
+ *        - fail_retry_cnt = -1（自動リトライ。複数台同時送信時のアービトレーション負けでも欠損せず再送。相手未接続時のキュー溜まりを抑えたい場合は 0 や 3〜5 に変更可）
  *        - overwrite_on_full = true（受信キュー満杯時は最新データ優先）
  *        - filter = 全標準ID受信
  */
@@ -173,7 +173,7 @@ typedef struct {
     .bitrate = (bus_bitrate),                             \
     .tx_queue_depth = CAN_DEFAULT_TX_QUEUE_DEPTH,         \
     .rx_queue_depth = CAN_DEFAULT_RX_QUEUE_DEPTH,         \
-    .fail_retry_cnt = 0,                                  \
+    .fail_retry_cnt = -1,                                 \
     .filter = CAN_FILTER_CONFIG_ACCEPT_ALL(),             \
     .overwrite_on_full = true,                            \
     .listen_only = false,                                 \
