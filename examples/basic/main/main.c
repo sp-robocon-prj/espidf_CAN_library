@@ -59,17 +59,19 @@ static void can_rx_task(void *arg)
         /* フレーム到着までスリープ待機し、到着直後に即起床して対応する struct へ展開する */
         if (can_receive_wait(can, &rx_frame, CAN_WAIT_FOREVER) == ESP_OK) {
 #if APP_ROLE == 0
-            feedback_data_t fb = {0};
-            if (can_frame_unpack(&rx_frame, &fb) == ESP_OK) {
-                taskENTER_CRITICAL(&s_rx_mux);
-                if (rx_frame.id == CAN_ID_FEEDBACK_A) {
-                    s_rx_store.feedback_a = fb;
-                } else if (rx_frame.id == CAN_ID_FEEDBACK_B) {
-                    s_rx_store.feedback_b = fb;
+            if (rx_frame.id == CAN_ID_FEEDBACK_A || rx_frame.id == CAN_ID_FEEDBACK_B) {
+                feedback_data_t fb = {0};
+                if (can_frame_unpack(&rx_frame, &fb) == ESP_OK) {
+                    taskENTER_CRITICAL(&s_rx_mux);
+                    if (rx_frame.id == CAN_ID_FEEDBACK_A) {
+                        s_rx_store.feedback_a = fb;
+                    } else {
+                        s_rx_store.feedback_b = fb;
+                    }
+                    s_rx_store.last_id = rx_frame.id;
+                    s_rx_store.has_rx = true;
+                    taskEXIT_CRITICAL(&s_rx_mux);
                 }
-                s_rx_store.last_id = rx_frame.id;
-                s_rx_store.has_rx = true;
-                taskEXIT_CRITICAL(&s_rx_mux);
             }
 #else
             switch (rx_frame.id) {
