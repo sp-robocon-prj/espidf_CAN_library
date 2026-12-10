@@ -16,20 +16,49 @@ concurrency:
 
 jobs:
   build:
+    name: Build (${{ matrix.idf }} / ${{ matrix.target }})
     runs-on: ubuntu-latest
     container:
-      image: espressif/idf:release-v6.1
+      image: espressif/idf:${{ matrix.idf }}
     strategy:
       fail-fast: false
       matrix:
-        target: [esp32c3, esp32s3, esp32c5, esp32c6]
+        idf:
+          - release-v5.5
+          - release-v6.0
+          - release-v6.1
+          - release-v6.2
+        # TWAI (CAN) 対応の全 ESP ターゲット (esp32c2 / esp32c61 は TWAI 非搭載のため除外)
+        target:
+          - esp32
+          - esp32s2
+          - esp32s3
+          - esp32c3
+          - esp32c5
+          - esp32c6
+          - esp32h2
+          - esp32p4
+          - esp32s31
+          - esp32h21
+          - esp32h4
+        exclude:
+          # esp32s31 は ESP-IDF v6.1 以降で対応
+          - idf: release-v5.5
+            target: esp32s31
+          - idf: release-v6.0
+            target: esp32s31
+          # esp32h21 / esp32h4 の TWAI 対応は ESP-IDF v6.0 以降 (preview ターゲット)
+          - idf: release-v5.5
+            target: esp32h21
+          - idf: release-v5.5
+            target: esp32h4
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Build example (${{ matrix.target }})
+      - name: Build example (${{ matrix.idf }} / ${{ matrix.target }})
         working-directory: examples/basic
         run: |
           . "$IDF_PATH/export.sh"
-          idf.py set-target ${{ matrix.target }}
+          idf.py --preview set-target ${{ matrix.target }}
           idf.py build

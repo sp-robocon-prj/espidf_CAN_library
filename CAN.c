@@ -530,6 +530,73 @@ esp_err_t can_send_multi(can_handle_t handle, const can_frame_t *frames, size_t 
     return ret;
 }
 
+esp_err_t can_frame_pack_raw(can_frame_t *out_frame, uint16_t id, const void *data, size_t len)
+{
+    ESP_RETURN_ON_FALSE(out_frame != NULL, ESP_ERR_INVALID_ARG, TAG, "out_frame is NULL");
+    ESP_RETURN_ON_FALSE(id <= CAN_STD_ID_MAX, ESP_ERR_INVALID_ARG, TAG,
+                        "Invalid standard ID: 0x%X (max 0x%X)", id, CAN_STD_ID_MAX);
+    ESP_RETURN_ON_FALSE(len <= CAN_MAX_DATA_LEN, ESP_ERR_INVALID_ARG, TAG,
+                        "Payload size %u exceeds max %u", (unsigned)len, CAN_MAX_DATA_LEN);
+    ESP_RETURN_ON_FALSE(len == 0U || data != NULL, ESP_ERR_INVALID_ARG, TAG,
+                        "data is NULL while len > 0");
+
+    memset(out_frame, 0, sizeof(*out_frame));
+    out_frame->id = id;
+    out_frame->len = (uint8_t)len;
+    if (len > 0U) {
+        memcpy(out_frame->data, data, len);
+    }
+    return ESP_OK;
+}
+
+esp_err_t can_frame_unpack_raw(const can_frame_t *frame, void *out_data, size_t expected_len)
+{
+    ESP_RETURN_ON_FALSE(frame != NULL, ESP_ERR_INVALID_ARG, TAG, "frame is NULL");
+    ESP_RETURN_ON_FALSE(expected_len <= CAN_MAX_DATA_LEN, ESP_ERR_INVALID_ARG, TAG,
+                        "Expected size %u exceeds max %u", (unsigned)expected_len, CAN_MAX_DATA_LEN);
+    ESP_RETURN_ON_FALSE(expected_len == 0U || out_data != NULL, ESP_ERR_INVALID_ARG, TAG,
+                        "out_data is NULL while expected_len > 0");
+
+    if (frame->rtr) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if ((size_t)frame->len != expected_len) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+    if (expected_len > 0U) {
+        memcpy(out_data, frame->data, expected_len);
+    }
+    return ESP_OK;
+}
+
+esp_err_t can_send_struct_raw(can_handle_t handle, uint16_t id, const void *data, size_t len)
+{
+    ESP_RETURN_ON_FALSE(len <= CAN_MAX_DATA_LEN, ESP_ERR_INVALID_ARG, TAG,
+                        "Struct size %u exceeds max %u", (unsigned)len, CAN_MAX_DATA_LEN);
+    return can_send_data(handle, id, (const uint8_t *)data, (uint8_t)len);
+}
+
+esp_err_t can_receive_struct_wait_raw(can_handle_t handle, uint16_t *out_id,
+                                      void *out_data, size_t expected_len,
+                                      uint32_t timeout_ms)
+{
+    ESP_RETURN_ON_FALSE(handle != NULL, ESP_ERR_INVALID_ARG, TAG, "handle is NULL");
+    ESP_RETURN_ON_FALSE(expected_len <= CAN_MAX_DATA_LEN, ESP_ERR_INVALID_ARG, TAG,
+                        "Expected size %u exceeds max %u", (unsigned)expected_len, CAN_MAX_DATA_LEN);
+    ESP_RETURN_ON_FALSE(expected_len == 0U || out_data != NULL, ESP_ERR_INVALID_ARG, TAG,
+                        "out_data is NULL while expected_len > 0");
+
+    can_frame_t frame = {0};
+    esp_err_t err = can_receive_wait(handle, &frame, timeout_ms);
+    if (err != ESP_OK) {
+        return err;
+    }
+    if (out_id != NULL) {
+        *out_id = frame.id;
+    }
+    return can_frame_unpack_raw(&frame, out_data, expected_len);
+}
+
 esp_err_t can_receive_wait(can_handle_t handle, can_frame_t *out_frame, uint32_t timeout_ms)
 {
     ESP_RETURN_ON_FALSE(handle != NULL && out_frame != NULL, ESP_ERR_INVALID_ARG, TAG, "Invalid arguments");
