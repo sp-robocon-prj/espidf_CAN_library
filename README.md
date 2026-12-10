@@ -34,6 +34,7 @@ ESP-IDF（新 TWAI ドライバ `esp_driver_twai`）向けの **送受信統合 
 dependencies:
   espidf_CAN_library:
     git: https://github.com/sp-robocon-prj/espidf_CAN_library.git
+    version: "v1.1.0"
 ```
 
 依存コンポーネント: `esp_driver_twai`（ESP-IDF v5.5 / v6.x 以降）
