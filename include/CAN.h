@@ -3,6 +3,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 #include "esp_err.h"
 #include "esp_twai.h"
 #include "esp_twai_onchip.h"
@@ -19,6 +20,37 @@ extern "C" {
 
 /** Classic CAN の最大データ長（バイト） */
 #define CAN_MAX_DATA_LEN            (8U)
+
+/**
+ * @brief CAN ペイロード構造体のパディングを抑止する属性マクロ
+ *
+ * @note 構造体メンバ間のパディングを無くし、マイコン間でのレイアウトずれと
+ *       8バイト上限の意図しない超過を防ぎます。
+ *       例:
+ *       typedef struct CAN_PACKED {
+ *           uint8_t seq;
+ *           int16_t target_rpm;
+ *           uint8_t mode;
+ *       } motor_cmd_t;
+ */
+#define CAN_PACKED                  __attribute__((packed))
+
+/**
+ * @brief 構造体（または変数）のサイズが CAN 最大データ長（8バイト）以下であることをコンパイル時に検証する
+ */
+#ifdef __cplusplus
+#define CAN_STATIC_ASSERT_PAYLOAD(type_or_expr) \
+    static_assert(sizeof(type_or_expr) <= CAN_MAX_DATA_LEN, \
+                  "CAN payload struct must be <= 8 bytes (CAN_MAX_DATA_LEN)")
+#else
+#define CAN_STATIC_ASSERT_PAYLOAD(type_or_expr) \
+    _Static_assert(sizeof(type_or_expr) <= CAN_MAX_DATA_LEN, \
+                   "CAN payload struct must be <= 8 bytes (CAN_MAX_DATA_LEN)")
+#endif
+
+/** 内部用: 式の中で構造体サイズ <= 8バイトをコンパイル時検証するマクロ */
+#define CAN_INTERNAL_CHECK_STRUCT_SIZE(ptr) \
+    ((void)sizeof(char[(sizeof(*(ptr)) <= CAN_MAX_DATA_LEN) ? 1 : -1]))
 
 /** デフォルトの送信キュー深さ（一度に can_send_multi で送る最大件数以上に設定） */
 #define CAN_DEFAULT_TX_QUEUE_DEPTH  (16U)
@@ -248,6 +280,144 @@ esp_err_t can_send_data(can_handle_t handle, uint16_t id, const uint8_t *data, u
  *      - ESP_ERR_TIMEOUT: 送信キュー空き不足（待機せず即返却）
  */
 esp_err_t can_send_multi(can_handle_t handle, const can_frame_t *frames, size_t count);
+
+/**
+ * @brief 任意の生データから送信用 can_frame_t を生成する（can_send_multi の配列初期化向け）
+ *
+ * @note 通常は型・サイズを自動検証する can_frame_from_struct() マクロを使用してください。
+ */
+static inline can_frame_t can_frame_from_raw(uint16_t id, const void *data, size_t len)
+{
+    can_frame_t frame;
+    memset(&frame, 0, sizeof(frame));
+    frame.id = id;
+    if (len <= CAN_MAX_DATA_LEN) {
+        frame.len = (uint8_t)len;
+        if (data != NULL && len > 0U) {
+            memcpy(frame.data, data, len);
+        }
+    } else {
+        /* 送信時バリデーション（validate_tx_frame）で確実に ESP_ERR_INVALID_ARG にする */
+        frame.len = (uint8_t)(CAN_MAX_DATA_LEN + 1U);
+    }
+    return frame;
+}
+
+/**
+ * @brief 任意の構造体（8バイト以下）から送信用 can_frame_t を生成する
+ *
+ * @note 構造体サイズが 8バイトを超える場合はコンパイルエラーになります。
+ *       can_send_multi() 用の配列初期化子に直接記述できます。
+ *       例: can_frame_t batch[] = { can_frame_from_struct(0x101, &motor_cmd) };
+ *       ※ 異なるエンディアンの機器間ではバイトオーダーに注意してください（ESP32 はリトルエンディアン）。
+ *
+ * @param id         標準11bit CAN ID (0x000 〜 0x7FF)
+ * @param struct_ptr 送信する構造体へのポインタ（例: &cmd）
+ * @return 生成された can_frame_t
+ */
+#define can_frame_from_struct(id, struct_ptr) \
+    (CAN_INTERNAL_CHECK_STRUCT_SIZE(struct_ptr), \
+     can_frame_from_raw((id), (struct_ptr), sizeof(*(struct_ptr))))
+
+/**
+ * @brief 任意の生データを送信用 can_frame_t にパックする（通常は can_frame_pack() を使用）
+ *
+ * @param[out] out_frame 出力先フレーム
+ * @param[in]  id        標準11bit CAN ID (0x000 〜 0x7FF)
+ * @param[in]  data      元データへのポインタ (len == 0 の場合は NULL 可)
+ * @param[in]  len       データ長 (0 〜 8)
+ * @return ESP_OK / ESP_ERR_INVALID_ARG
+ */
+esp_err_t can_frame_pack_raw(can_frame_t *out_frame, uint16_t id, const void *data, size_t len);
+
+/**
+ * @brief 任意の構造体（8バイト以下）を送信用 can_frame_t にパックする
+ *
+ * @note 構造体サイズが 8バイトを超える場合はコンパイルエラーになります。
+ *
+ * @param out_frame  出力先の can_frame_t ポインタ
+ * @param id         標準11bit CAN ID (0x000 〜 0x7FF)
+ * @param struct_ptr 送信する構造体へのポインタ
+ * @return ESP_OK / ESP_ERR_INVALID_ARG
+ */
+#define can_frame_pack(out_frame, id, struct_ptr) \
+    (CAN_INTERNAL_CHECK_STRUCT_SIZE(struct_ptr), \
+     can_frame_pack_raw((out_frame), (id), (struct_ptr), sizeof(*(struct_ptr))))
+
+/**
+ * @brief 受信した can_frame_t から指定サイズのデータを取り出す（通常は can_frame_unpack() を使用）
+ *
+ * @note RTR フレームは ESP_ERR_INVALID_ARG、受信データ長と expected_len の不一致は ESP_ERR_INVALID_SIZE を返します。
+ *
+ * @param[in]  frame        受信フレーム
+ * @param[out] out_data     展開先バッファへのポインタ
+ * @param[in]  expected_len 期待するデータ長（0 〜 8）
+ * @return
+ *      - ESP_OK: 展開成功
+ *      - ESP_ERR_INVALID_ARG: 引数不正または RTR フレーム
+ *      - ESP_ERR_INVALID_SIZE: 受信フレームの len と expected_len が一致しない
+ */
+esp_err_t can_frame_unpack_raw(const can_frame_t *frame, void *out_data, size_t expected_len);
+
+/**
+ * @brief 受信した can_frame_t を構造体（8バイト以下）へ展開する（サイズ一致検証付き）
+ *
+ * @note 構造体サイズが 8バイトを超える場合はコンパイルエラーになります。
+ *       受信データ長（frame->len）と sizeof(*out_struct_ptr) が一致しない場合は ESP_ERR_INVALID_SIZE を返します。
+ *
+ * @param frame          受信した can_frame_t へのポインタ
+ * @param out_struct_ptr 展開先の構造体へのポインタ
+ * @return ESP_OK / ESP_ERR_INVALID_ARG / ESP_ERR_INVALID_SIZE
+ */
+#define can_frame_unpack(frame, out_struct_ptr) \
+    (CAN_INTERNAL_CHECK_STRUCT_SIZE(out_struct_ptr), \
+     can_frame_unpack_raw((frame), (out_struct_ptr), sizeof(*(out_struct_ptr))))
+
+/**
+ * @brief 任意の生データを指定IDで即送信する（通常は can_send_struct() を使用）
+ */
+esp_err_t can_send_struct_raw(can_handle_t handle, uint16_t id, const void *data, size_t len);
+
+/**
+ * @brief 任意の構造体（8バイト以下）を指定した標準IDで即送信する（非ブロッキング・待機なし）
+ *
+ * @note 構造体サイズが 8バイトを超える場合はコンパイルエラーになります。
+ *
+ * @param handle     CANハンドル
+ * @param id         標準11bit CAN ID (0x000 〜 0x7FF)
+ * @param struct_ptr 送信する構造体へのポインタ（例: &cmd）
+ * @return esp_err_t（can_send_frame と同じ）
+ */
+#define can_send_struct(handle, id, struct_ptr) \
+    (CAN_INTERNAL_CHECK_STRUCT_SIZE(struct_ptr), \
+     can_send_struct_raw((handle), (id), (struct_ptr), sizeof(*(struct_ptr))))
+
+/**
+ * @brief 受信キューから1フレーム取り出して指定サイズのバッファへ展開する（通常は can_receive_struct_wait() を使用）
+ */
+esp_err_t can_receive_struct_wait_raw(can_handle_t handle, uint16_t *out_id,
+                                      void *out_data, size_t expected_len,
+                                      uint32_t timeout_ms);
+
+/**
+ * @brief 受信キューから1フレーム取り出して構造体（8バイト以下）へ直接展開する
+ *
+ * @note 単一ID受信や同一構造体フォーマットの受信に便利です。
+ *       複数IDで異なる構造体を受信する場合は can_receive_wait() + switch(frame.id) + can_frame_unpack() を使用してください。
+ *
+ * @param handle         CANハンドル
+ * @param out_id         受信した標準IDの格納先（不要な場合は NULL 可）
+ * @param out_struct_ptr 展開先の構造体へのポインタ
+ * @param timeout_ms     最大待機時間 [ms] (0: 待機なし / CAN_WAIT_FOREVER: 無期限待機)
+ * @return
+ *      - ESP_OK: 受信・展開成功
+ *      - ESP_ERR_TIMEOUT: タイムアウト（未読フレームなし）
+ *      - ESP_ERR_INVALID_SIZE: 受信データ長と構造体サイズが不一致（out_id には受信IDが格納されます）
+ *      - ESP_ERR_INVALID_ARG: 引数不正または RTR フレーム
+ */
+#define can_receive_struct_wait(handle, out_id, out_struct_ptr, timeout_ms) \
+    (CAN_INTERNAL_CHECK_STRUCT_SIZE(out_struct_ptr), \
+     can_receive_struct_wait_raw((handle), (out_id), (out_struct_ptr), sizeof(*(out_struct_ptr)), (timeout_ms)))
 
 /**
  * @brief 受信キューから標準IDフレームを1件取り出す（タイムアウト指定待機対応）

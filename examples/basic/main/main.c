@@ -3,11 +3,12 @@
 #include "freertos/task.h"
 #include "esp_log.h"
 #include "CAN.h"
+#include "can_messages.h"
 
 /**
- * 0: 送受信両用デモ（複数ID 0x101, 0x102, 0x200 を10ms周期で送信しつつ、別タスクで Dual ID 0x301 & 0x302 をイベント駆動受信）
- * 1: 受信側デモ（別タスクで Dual ID フィルタ: 0x101 & 0x200 をイベント駆動受信）
- * 2: 送信専用デモ（受信無効フィルタで 0x101, 0x102, 0x200 を10ms周期で一括即送信）
+ * 0: 送受信両用デモ（複数ID 0x101, 0x102, 0x200 を10ms周期で struct 一括送信しつつ、別タスクで Dual ID 0x301 & 0x302 をイベント駆動受信）
+ * 1: 受信側デモ（別タスクで Dual ID フィルタ: 0x101 & 0x200 をイベント駆動受信して各 struct へ展開）
+ * 2: 送信専用デモ（受信無効フィルタで 0x101, 0x102, 0x200 を10ms周期で struct 一括即送信）
  */
 #ifndef APP_ROLE
 #define APP_ROLE            0
@@ -31,18 +32,23 @@
 
 #define CAN_BITRATE_BPS     500000
 
-#define CAN_ID_MOTOR_A      0x101
-#define CAN_ID_MOTOR_B      0x102
-#define CAN_ID_SENSOR_CMD   0x200
-#define CAN_ID_FEEDBACK_A   0x301
-#define CAN_ID_FEEDBACK_B   0x302
-
 static const char *TAG = "can_demo";
 
 #if APP_ROLE == 0 || APP_ROLE == 1
+typedef struct {
+    bool has_rx;
+    uint16_t last_id;
+#if APP_ROLE == 0
+    feedback_data_t feedback_a;
+    feedback_data_t feedback_b;
+#else
+    motor_a_cmd_t motor_a;
+    sensor_cmd_t sensor_cmd;
+#endif
+} rx_store_t;
+
 static portMUX_TYPE s_rx_mux = portMUX_INITIALIZER_UNLOCKED;
-static can_frame_t s_last_rx = {0};
-static bool s_has_rx = false;
+static rx_store_t s_rx_store = {0};
 
 static void can_rx_task(void *arg)
 {
@@ -50,12 +56,49 @@ static void can_rx_task(void *arg)
     can_frame_t rx_frame = {0};
 
     while (1) {
-        /* フレーム到着までスリープ待機し、到着直後に即起床して処理する */
+        /* フレーム到着までスリープ待機し、到着直後に即起床して対応する struct へ展開する */
         if (can_receive_wait(can, &rx_frame, CAN_WAIT_FOREVER) == ESP_OK) {
-            taskENTER_CRITICAL(&s_rx_mux);
-            s_last_rx = rx_frame;
-            s_has_rx = true;
-            taskEXIT_CRITICAL(&s_rx_mux);
+#if APP_ROLE == 0
+            feedback_data_t fb = {0};
+            if (can_frame_unpack(&rx_frame, &fb) == ESP_OK) {
+                taskENTER_CRITICAL(&s_rx_mux);
+                if (rx_frame.id == CAN_ID_FEEDBACK_A) {
+                    s_rx_store.feedback_a = fb;
+                } else if (rx_frame.id == CAN_ID_FEEDBACK_B) {
+                    s_rx_store.feedback_b = fb;
+                }
+                s_rx_store.last_id = rx_frame.id;
+                s_rx_store.has_rx = true;
+                taskEXIT_CRITICAL(&s_rx_mux);
+            }
+#else
+            switch (rx_frame.id) {
+            case CAN_ID_MOTOR_A: {
+                motor_a_cmd_t cmd = {0};
+                if (can_frame_unpack(&rx_frame, &cmd) == ESP_OK) {
+                    taskENTER_CRITICAL(&s_rx_mux);
+                    s_rx_store.motor_a = cmd;
+                    s_rx_store.last_id = rx_frame.id;
+                    s_rx_store.has_rx = true;
+                    taskEXIT_CRITICAL(&s_rx_mux);
+                }
+                break;
+            }
+            case CAN_ID_SENSOR_CMD: {
+                sensor_cmd_t cmd = {0};
+                if (can_frame_unpack(&rx_frame, &cmd) == ESP_OK) {
+                    taskENTER_CRITICAL(&s_rx_mux);
+                    s_rx_store.sensor_cmd = cmd;
+                    s_rx_store.last_id = rx_frame.id;
+                    s_rx_store.has_rx = true;
+                    taskEXIT_CRITICAL(&s_rx_mux);
+                }
+                break;
+            }
+            default:
+                break;
+            }
+#endif
         }
     }
 }
@@ -89,28 +132,34 @@ void app_main(void)
     ESP_ERROR_CHECK(rx_task_ok == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
 #endif
 
+#if APP_ROLE == 0 || APP_ROLE == 2
     uint8_t seq = 0;
+#endif
     uint32_t tick_cnt = 0;
 
     while (1) {
 #if APP_ROLE == 0 || APP_ROLE == 2
-        /* 複数の異なる標準IDへ、それぞれ別データを待機なしで一括即送信 */
+        /* 各IDのデータを struct で組み立てて、そのまま待機なしで一括即送信 */
+        motor_a_cmd_t motor_a = {
+            .seq = seq,
+            .target_rpm = 1500,
+            .mode = 1,
+        };
+        motor_b_cmd_t motor_b = {
+            .seq = seq,
+            .target_rpm = -800,
+            .torque_limit = 500,
+            .flags = 0x03,
+        };
+        sensor_cmd_t sensor_cmd = {
+            .command = 0x01,
+            .seq = seq,
+        };
+
         can_frame_t batch[] = {
-            {
-                .id = CAN_ID_MOTOR_A,
-                .data = { seq, 0x10, 0x20, 0x30 },
-                .len = 4,
-            },
-            {
-                .id = CAN_ID_MOTOR_B,
-                .data = { seq, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE },
-                .len = 6,
-            },
-            {
-                .id = CAN_ID_SENSOR_CMD,
-                .data = { 0x01, seq },
-                .len = 2,
-            },
+            can_frame_from_struct(CAN_ID_MOTOR_A, &motor_a),
+            can_frame_from_struct(CAN_ID_MOTOR_B, &motor_b),
+            can_frame_from_struct(CAN_ID_SENSOR_CMD, &sensor_cmd),
         };
 
         esp_err_t tx_err = can_send_multi(can, batch, sizeof(batch) / sizeof(batch[0]));
@@ -123,24 +172,36 @@ void app_main(void)
         if ((tick_cnt % 50) == 0) {
             can_status_t st = {0};
             if (can_get_status(can, &st) == ESP_OK) {
-                can_frame_t last_rx = {0};
-                bool has_rx = false;
 #if APP_ROLE == 0 || APP_ROLE == 1
+                rx_store_t snap = {0};
                 taskENTER_CRITICAL(&s_rx_mux);
-                last_rx = s_last_rx;
-                has_rx = s_has_rx;
+                snap = s_rx_store;
                 taskEXIT_CRITICAL(&s_rx_mux);
-#endif
-                if (has_rx) {
-                    ESP_LOGI(TAG, "[%s] tx_ok=%lu rx=%lu drop=%lu err=%lu st=%d | last RX ID=0x%03X len=%u [%02X %02X %02X %02X]",
+
+                if (snap.has_rx) {
+#if APP_ROLE == 0
+                    const feedback_data_t *fb = (snap.last_id == CAN_ID_FEEDBACK_A)
+                                                    ? &snap.feedback_a
+                                                    : &snap.feedback_b;
+                    ESP_LOGI(TAG, "[%s] tx_ok=%lu rx=%lu drop=%lu err=%lu st=%d | last RX ID=0x%03X seq=%u rpm=%d status=0x%02X",
                              role_name,
                              (unsigned long)st.tx_success_count,
                              (unsigned long)st.rx_count,
                              (unsigned long)st.rx_drop_count,
                              (unsigned long)st.bus_err_count,
                              (int)st.state,
-                             last_rx.id, last_rx.len,
-                             last_rx.data[0], last_rx.data[1], last_rx.data[2], last_rx.data[3]);
+                             snap.last_id,
+                             fb->seq, fb->actual_rpm, fb->status);
+#else
+                    ESP_LOGI(TAG, "[%s] rx=%lu drop=%lu err=%lu st=%d | motorA(seq=%u rpm=%d mode=%u) sensor(cmd=0x%02X seq=%u)",
+                             role_name,
+                             (unsigned long)st.rx_count,
+                             (unsigned long)st.rx_drop_count,
+                             (unsigned long)st.bus_err_count,
+                             (int)st.state,
+                             snap.motor_a.seq, snap.motor_a.target_rpm, snap.motor_a.mode,
+                             snap.sensor_cmd.command, snap.sensor_cmd.seq);
+#endif
                 } else {
                     ESP_LOGI(TAG, "[%s] tx_ok=%lu tx_fail=%lu rx=%lu drop=%lu err=%lu st=%d",
                              role_name,
@@ -151,13 +212,25 @@ void app_main(void)
                              (unsigned long)st.bus_err_count,
                              (int)st.state);
                 }
+#else
+                ESP_LOGI(TAG, "[%s] tx_ok=%lu tx_fail=%lu rx=%lu drop=%lu err=%lu st=%d",
+                         role_name,
+                         (unsigned long)st.tx_success_count,
+                         (unsigned long)st.tx_fail_count,
+                         (unsigned long)st.rx_count,
+                         (unsigned long)st.rx_drop_count,
+                         (unsigned long)st.bus_err_count,
+                         (int)st.state);
+#endif
                 if (st.state == TWAI_ERROR_BUS_OFF) {
                     can_recover(can);
                 }
             }
         }
 
+#if APP_ROLE == 0 || APP_ROLE == 2
         seq++;
+#endif
         tick_cnt++;
         vTaskDelay(pdMS_TO_TICKS(10));
     }

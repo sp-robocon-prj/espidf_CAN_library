@@ -15,27 +15,26 @@ ESP-IDF（新 TWAI ドライバ `esp_driver_twai`）向けの **送受信統合 
   - デフォルトでシングルショット（`fail_retry_cnt = 0`）設定（複数台同時送信でアービトレーション再送をしたい場合は `cfg.fail_retry_cnt = -1` に変更可能）。
   - 受信キュー満杯時は最古フレームを破棄して最新フレームを保持（`overwrite_on_full = true`）。
 - **送信機能**:
-  - 単一フレーム即送信（`can_send_frame` / `can_send_data`）
-  - **複数 ID への一括即送信**（`can_send_multi` — 事前検証により空き不足時は部分送信せず即 `ESP_ERR_TIMEOUT`）
+  - 単一フレーム即送信（`can_send_frame` / `can_send_data` / `can_send_struct`）
+  - **複数 ID への一括即送信**（`can_send_multi` + `can_frame_from_struct` — 事前検証により空き不足時は部分送信せず即 `ESP_ERR_TIMEOUT`）
 - **受信機能**:
   - **全標準 ID / 単一 ID（マスク対応）/ Dual ID（マスク対応）/ 受信無効** フィルタをサポート
-  - 内部 FreeRTOS キュー方式（`can_receive_wait`）で通常タスクから安全にイベント駆動／非ブロッキング取得が可能
+  - 内部 FreeRTOS キュー方式（`can_receive_wait` / `can_receive_struct_wait`）で通常タスクから安全にイベント駆動／非ブロッキング取得が可能
+  - `can_frame_unpack` により受信フレームから構造体へサイズ検証付きで直接展開可能
   - 実行中のフィルタ再設定（`can_reconfig_filter`）に対応
+- **struct ペイロード管理（8バイト以内）**:
+  - `CAN_PACKED`（パディング抑止）と `CAN_STATIC_ASSERT_PAYLOAD` により、8バイト超過をコンパイル時に検出
+  - `can_send_struct` / `can_frame_from_struct` / `can_frame_pack` / `can_frame_unpack` / `can_receive_struct_wait` すべてがコンパイル時にサイズ上限（8バイト）を自動チェック
 
 ---
 
 ## 導入方法（`idf_component.yml`）
 
-`version` にリリース済みの Git タグを指定してバージョンを固定して導入してください（利用可能なバージョンは [Releases](https://github.com/sp-robocon-prj/espidf_CAN_library/releases) を参照）。
-
 ```yaml
 dependencies:
   espidf_CAN_library:
     git: https://github.com/sp-robocon-prj/espidf_CAN_library.git
-    version: "v1.0.0"
 ```
-
-> `version` を省略した場合はデフォルトブランチ（`main`）の最新が取得されます。バージョンを切り替える際は `version` のタグを変更してビルド（または `idf.py reconfigure`）してください。
 
 依存コンポーネント: `esp_driver_twai`（ESP-IDF v5.5 / v6.x 以降）
 
@@ -89,6 +88,88 @@ if (can_receive_wait(can, &rx_frame, CAN_WAIT_FOREVER) == ESP_OK) {
 // ※ 周期ループ内で待たずに取り出したい場合は timeout_ms = 0 を指定
 // for (int i = 0; i < 32 && can_receive_wait(can, &rx_frame, 0) == ESP_OK; i++) { ... }
 ```
+
+### 2. `struct` でのデータ管理（8バイト以内・推奨）
+
+`data[8]` に 1 バイトずつ詰める代わりに、任意の `CAN_PACKED` 構造体（最大 8 バイト）をそのまま送受信できます。8 バイトを超える構造体を渡した場合はコンパイルエラーになります。
+
+複数プロジェクト（メイン基板・サブ基板など）で CAN 通信する場合は、サンプルの `examples/basic/main/can_messages.h` のように **ID と構造体定義を別ヘッダ（`.h`）に切り出して共通化** しておくと、基板間のデータ形式の食い違いを防げます。
+
+**`can_messages.h`（各プロジェクトで共有する定義ヘッダ）:**
+
+```c
+#pragma once
+#include <stdint.h>
+#include "CAN.h"
+
+#define CAN_ID_MOTOR_A    0x101U
+#define CAN_ID_SENSOR_CMD 0x200U
+
+// パディング無しで構造体を定義（8バイト以下）
+typedef struct CAN_PACKED {
+    uint8_t seq;
+    int16_t target_rpm;
+    uint8_t mode;
+} motor_cmd_t;
+CAN_STATIC_ASSERT_PAYLOAD(motor_cmd_t);
+
+typedef struct CAN_PACKED {
+    uint8_t command;
+    uint8_t seq;
+} sensor_cmd_t;
+CAN_STATIC_ASSERT_PAYLOAD(sensor_cmd_t);
+```
+
+**`main.c`（送受信側での利用例）:**
+
+```c
+#include "CAN.h"
+#include "can_messages.h"
+
+// 1) 単一 struct を即送信
+motor_cmd_t motor = { .seq = 1, .target_rpm = 1500, .mode = 1 };
+can_send_struct(can, CAN_ID_MOTOR_A, &motor);
+
+// 2) 複数 ID の struct をまとめて一括即送信
+sensor_cmd_t sensor = { .command = 0x01, .seq = 1 };
+can_frame_t batch[] = {
+    can_frame_from_struct(CAN_ID_MOTOR_A, &motor),
+    can_frame_from_struct(CAN_ID_SENSOR_CMD, &sensor),
+};
+can_send_multi(can, batch, sizeof(batch) / sizeof(batch[0]));
+
+// 3) 複数 ID を受信して ID ごとに struct へ展開（サイズ一致を自動検証）
+can_frame_t rx_frame = {0};
+if (can_receive_wait(can, &rx_frame, CAN_WAIT_FOREVER) == ESP_OK) {
+    switch (rx_frame.id) {
+    case CAN_ID_MOTOR_A: {
+        motor_cmd_t rx_motor = {0};
+        if (can_frame_unpack(&rx_frame, &rx_motor) == ESP_OK) {
+            // rx_motor.target_rpm などをそのまま参照可能
+        }
+        break;
+    }
+    case CAN_ID_SENSOR_CMD: {
+        sensor_cmd_t rx_sensor = {0};
+        if (can_frame_unpack(&rx_frame, &rx_sensor) == ESP_OK) {
+            // rx_sensor.command などをそのまま参照可能
+        }
+        break;
+    }
+    }
+}
+
+// 4) 単一フォーマットのみ受信する場合は1回で待機＋展開も可能（第2引数 out_id は NULL 可）
+motor_cmd_t rx_motor = {0};
+uint16_t rx_id = 0;
+if (can_receive_struct_wait(can, &rx_id, &rx_motor, CAN_WAIT_FOREVER) == ESP_OK) {
+    // rx_id と rx_motor を取得完了
+}
+```
+
+> **struct 送受信の注意点**
+> - ESP32 同士（いずれもリトルエンディアン）であれば `CAN_PACKED` 構造体をそのまま共有できます。ビッグエンディアンのマイコンと通信する場合はバイトオーダー変換を行ってください。
+> - `can_frame_unpack()` / `can_receive_struct_wait()` は受信データ長（`len`）と `sizeof(struct)` が一致しない場合に `ESP_ERR_INVALID_SIZE` を返します。
 
 > **運用の注意点**
 > - 高速な受信ループ（10 ms 周期など）の中で毎フレーム `ESP_LOGI` / `printf` を出力すると UART0（115200 bps）が詰まって Watchdog が発動する原因になります。ログは間引いて出力してください。
