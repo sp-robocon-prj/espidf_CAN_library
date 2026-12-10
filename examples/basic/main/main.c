@@ -111,8 +111,7 @@ void app_main(void)
     can_config_t cfg = CAN_CONFIG_DEFAULT(CAN_TX_GPIO, CAN_RX_GPIO, CAN_BITRATE_BPS);
 
 #if APP_ROLE == 0
-    /* 送受信両用: 複数台同時送信時のアービトレーション再送を有効化 */
-    cfg.fail_retry_cnt = -1;
+    /* 送受信両用（デフォルトで fail_retry_cnt = -1 の自動リトライ有効） */
     cfg.filter = (can_filter_config_t)CAN_FILTER_CONFIG_DUAL_ID(CAN_ID_FEEDBACK_A, CAN_ID_FEEDBACK_B);
     const char *role_name = "FULL_DUPLEX";
 #elif APP_ROLE == 1
