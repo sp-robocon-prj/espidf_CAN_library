@@ -25,6 +25,11 @@ ESP-IDF（新 TWAI ドライバ `esp_driver_twai`）向けの **送受信統合 
 - **struct ペイロード管理（8バイト以内）**:
   - `CAN_PACKED`（パディング抑止）と `CAN_STATIC_ASSERT_PAYLOAD` により、8バイト超過をコンパイル時に検出
   - `can_send_struct` / `can_frame_from_struct` / `can_frame_pack` / `can_frame_unpack` / `can_receive_struct_wait` すべてがコンパイル時にサイズ上限（8バイト）を自動チェック
+- **Dual CAN 対応（CAN トランシーバー 2 系統同時利用）**:
+  - ESP32-C6 / ESP32-C5 / ESP32-P4 / ESP32-S31 など複数 TWAI コントローラ搭載チップで 2 系統を同時制御（`#include "CAN.h"` のまま利用可能）
+  - バスごとに独立したボーレート・受信フィルタ・送受信キューを保持（例: CAN0 = 1 Mbps モータ系 / CAN1 = 500 kbps センサ系）
+  - `can_dual_receive_wait()` により **1 つの受信タスクで CAN0 / CAN1 の両方をイベント駆動待機**（ラウンドロビン取得で片系高負荷時の飢餓を防止）
+  - 初期化時の GPIO ピン衝突検出・失敗時ロールバック解放・バス間転送ヘルパー（`can_dual_forward()`）を搭載
 
 ---
 
@@ -34,7 +39,7 @@ ESP-IDF（新 TWAI ドライバ `esp_driver_twai`）向けの **送受信統合 
 dependencies:
   espidf_CAN_library:
     git: https://github.com/sp-robocon-prj/espidf_CAN_library.git
-    version: "v1.1.0"
+    version: "v1.2.0"
 ```
 
 依存コンポーネント: `esp_driver_twai`（ESP-IDF v5.5 / v6.x 以降）
@@ -172,6 +177,58 @@ if (can_receive_struct_wait(can, &rx_id, &rx_motor, CAN_WAIT_FOREVER) == ESP_OK)
 > **struct 送受信の注意点**
 > - ESP32 同士（いずれもリトルエンディアン）であれば `CAN_PACKED` 構造体をそのまま共有できます。ビッグエンディアンのマイコンと通信する場合はバイトオーダー変換を行ってください。
 > - `can_frame_unpack()` / `can_receive_struct_wait()` は受信データ長（`len`）と `sizeof(struct)` が一致しない場合に `ESP_ERR_INVALID_SIZE` を返します。
+
+### 3. Dual CAN（CAN トランシーバー 2 系統同時利用）
+
+ESP32-C6 などハードウェア TWAI コントローラを 2 基以上搭載するターゲットでは、1 枚のマイコンに 2 つの CAN トランシーバーを接続して独立運用できます（サンプルは `examples/dual_can/` を参照）。
+
+| ハードウェア TWAI 数 (`CAN_MAX_CONTROLLERS`) | 対象ターゲット | `CAN_DUAL_SUPPORTED` |
+| :--- | :--- | :--- |
+| **2 基** | ESP32-C6, ESP32-C5, ESP32-S31 | `1`（対応） |
+| **3 基** | ESP32-P4 | `1`（対応・最大 3 系統） |
+| **1 基** | ESP32, ESP32-S2, ESP32-S3, ESP32-C3, ESP32-H2, ESP32-H21, ESP32-H4 | `0`（非対応・`can_dual_init()` は `ESP_ERR_NOT_SUPPORTED`） |
+
+```c
+#include "CAN.h"
+
+// CAN_BUS_0: TX=GPIO21, RX=GPIO20, 1 Mbps（例: モータ系統）
+// CAN_BUS_1: TX=GPIO5,  RX=GPIO4,  500 kbps（例: センサ系統）
+can_dual_config_t cfg = CAN_DUAL_CONFIG_DEFAULT(
+    GPIO_NUM_21, GPIO_NUM_20, 1000000,
+    GPIO_NUM_5,  GPIO_NUM_4,  500000
+);
+
+// 各バスに個別の受信フィルタを設定可能
+cfg.bus[CAN_BUS_0].filter = (can_filter_config_t)CAN_FILTER_CONFIG_SINGLE_ID(0x181);
+cfg.bus[CAN_BUS_1].filter = (can_filter_config_t)CAN_FILTER_CONFIG_ACCEPT_ALL();
+
+can_dual_handle_t dual = NULL;
+ESP_ERROR_CHECK(can_dual_init(&cfg, &dual));
+
+// バスを指定して struct を即送信
+can_dual_send_struct(dual, CAN_BUS_0, 0x101, &motor_cmd);
+can_dual_send_struct(dual, CAN_BUS_1, 0x201, &sensor_cmd);
+
+// 1 つの受信タスクで CAN_BUS_0 / CAN_BUS_1 の両方からイベント駆動受信
+can_bus_id_t bus = CAN_BUS_0;
+can_frame_t rx_frame = {0};
+if (can_dual_receive_wait(dual, &bus, &rx_frame, CAN_WAIT_FOREVER) == ESP_OK) {
+    if (bus == CAN_BUS_0) {
+        // CAN0 からのフレーム処理（必要なら CAN1 へブリッジ転送も可能）
+        // can_dual_forward(dual, CAN_BUS_1, &rx_frame);
+    } else {
+        // CAN1 からのフレーム処理
+    }
+}
+
+// 既存の個別 API を使いたい場合は can_dual_get_bus() で can_handle_t を取得可能
+can_handle_t bus0 = can_dual_get_bus(dual, CAN_BUS_0);
+```
+
+> **Dual CAN の注意点**
+> - CAN0 と CAN1 で GPIO ピンが重複している場合、`can_dual_init()` は `ESP_ERR_INVALID_ARG` を返して初期化を中断します。ストラッピングピン（ESP32-C6 の GPIO8 / 9 / 15 等）や USB-JTAG ピン（GPIO12 / 13）は避けてください。
+> - `can_dual_init()` で作成したハンドルを解放するときは、個別の `can_deinit()` ではなく必ず `can_dual_deinit()` を呼び出してください。
+> - `examples/dual_can/main/main.c` の `APP_MODE` を `1` に設定し、2 つのトランシーバーの CANH-CANH / CANL-CANL 同士を接続（終端抵抗あり）すると、ESP32-C6 単体で双方向疎通テストができます。
 
 > **運用の注意点**
 > - 高速な受信ループ（10 ms 周期など）の中で毎フレーム `ESP_LOGI` / `printf` を出力すると UART0（115200 bps）が詰まって Watchdog が発動する原因になります。ログは間引いて出力してください。

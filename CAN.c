@@ -9,6 +9,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"
 #include "soc/soc_caps.h"
 
 static const char *TAG = "CAN";
@@ -36,10 +37,18 @@ struct can_ctx_s {
 
     /* RX リソース */
     QueueHandle_t rx_queue;
+    SemaphoreHandle_t rx_notify_sem; /**< Dual CAN 統合受信待機用の通知セマフォ (単独利用時は NULL) */
+    bool managed_by_dual;            /**< true: can_dual_init() 配下で管理されている */
     bool overwrite_on_full;
     atomic_bool rx_enabled;
     atomic_uint_fast32_t rx_count;
     atomic_uint_fast32_t rx_drop_count;
+};
+
+struct can_dual_ctx_s {
+    struct can_ctx_s *bus[CAN_BUS_COUNT];
+    SemaphoreHandle_t rx_notify_sem;
+    atomic_uint_fast32_t next_rx_bus;
 };
 
 static bool IRAM_ATTR can_on_tx_done(twai_node_handle_t handle,
@@ -107,18 +116,25 @@ static bool IRAM_ATTR can_on_rx_done(twai_node_handle_t handle,
         memcpy(msg.data, raw_buf, len);
     }
 
+    bool enqueued = false;
     if (xQueueSendFromISR(ctx->rx_queue, &msg, &higher_prio_woken) == pdTRUE) {
         atomic_fetch_add_explicit(&ctx->rx_count, 1, memory_order_relaxed);
+        enqueued = true;
     } else if (ctx->overwrite_on_full) {
         /* リアルタイム優先: 最古フレームを破棄して最新フレームを格納 */
         can_frame_t discarded;
         (void)xQueueReceiveFromISR(ctx->rx_queue, &discarded, &higher_prio_woken);
         if (xQueueSendFromISR(ctx->rx_queue, &msg, &higher_prio_woken) == pdTRUE) {
             atomic_fetch_add_explicit(&ctx->rx_count, 1, memory_order_relaxed);
+            enqueued = true;
         }
         atomic_fetch_add_explicit(&ctx->rx_drop_count, 1, memory_order_relaxed);
     } else {
         atomic_fetch_add_explicit(&ctx->rx_drop_count, 1, memory_order_relaxed);
+    }
+
+    if (enqueued && ctx->rx_notify_sem != NULL) {
+        (void)xSemaphoreGiveFromISR(ctx->rx_notify_sem, &higher_prio_woken);
     }
 
     return (higher_prio_woken == pdTRUE);
@@ -326,7 +342,25 @@ static esp_err_t enqueue_single_frame_nowait_locked(struct can_ctx_s *ctx,
     return ESP_OK;
 }
 
-esp_err_t can_init(const can_config_t *config, can_handle_t *out_handle)
+static TickType_t ms_to_ticks(uint32_t timeout_ms)
+{
+    if (timeout_ms == 0U) {
+        return 0;
+    }
+    if (timeout_ms == CAN_WAIT_FOREVER) {
+        return portMAX_DELAY;
+    }
+    uint64_t ticks64 = ((uint64_t)timeout_ms * (uint64_t)configTICK_RATE_HZ + 999ULL) / 1000ULL;
+    if (ticks64 >= (uint64_t)portMAX_DELAY) {
+        return portMAX_DELAY - 1;
+    }
+    return (TickType_t)ticks64;
+}
+
+static esp_err_t can_init_internal(const can_config_t *config,
+                                   SemaphoreHandle_t rx_notify_sem,
+                                   bool managed_by_dual,
+                                   can_handle_t *out_handle)
 {
     ESP_RETURN_ON_FALSE(config != NULL && out_handle != NULL, ESP_ERR_INVALID_ARG, TAG, "config or out_handle is NULL");
     ESP_RETURN_ON_FALSE(config->bitrate > 0, ESP_ERR_INVALID_ARG, TAG, "bitrate must be > 0");
@@ -340,6 +374,8 @@ esp_err_t can_init(const can_config_t *config, can_handle_t *out_handle)
 
     ctx->listen_only = config->listen_only;
     ctx->overwrite_on_full = config->overwrite_on_full;
+    ctx->rx_notify_sem = rx_notify_sem;
+    ctx->managed_by_dual = managed_by_dual;
 
     ctx->node_mutex = xSemaphoreCreateMutex();
     ESP_GOTO_ON_FALSE(ctx->node_mutex != NULL, ESP_ERR_NO_MEM, err, TAG, "Failed to create node mutex");
@@ -419,9 +455,11 @@ err:
     return ret;
 }
 
-esp_err_t can_deinit(can_handle_t handle)
+static esp_err_t can_deinit_internal(can_handle_t handle, bool allow_managed)
 {
     ESP_RETURN_ON_FALSE(handle != NULL, ESP_ERR_INVALID_ARG, TAG, "handle is NULL");
+    ESP_RETURN_ON_FALSE(allow_managed || !handle->managed_by_dual, ESP_ERR_INVALID_STATE, TAG,
+                        "Bus is managed by Dual CAN; call can_dual_deinit() instead");
 
     esp_err_t err = twai_node_disable(handle->node);
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
@@ -441,6 +479,16 @@ esp_err_t can_deinit(can_handle_t handle)
     free(handle->slot_pool);
     free(handle);
     return ESP_OK;
+}
+
+esp_err_t can_init(const can_config_t *config, can_handle_t *out_handle)
+{
+    return can_init_internal(config, NULL, false, out_handle);
+}
+
+esp_err_t can_deinit(can_handle_t handle)
+{
+    return can_deinit_internal(handle, false);
 }
 
 esp_err_t can_send_frame(can_handle_t handle, const can_frame_t *frame)
@@ -601,20 +649,7 @@ esp_err_t can_receive_wait(can_handle_t handle, can_frame_t *out_frame, uint32_t
 {
     ESP_RETURN_ON_FALSE(handle != NULL && out_frame != NULL, ESP_ERR_INVALID_ARG, TAG, "Invalid arguments");
 
-    TickType_t wait_ticks;
-    if (timeout_ms == 0U) {
-        wait_ticks = 0;
-    } else if (timeout_ms == CAN_WAIT_FOREVER) {
-        wait_ticks = portMAX_DELAY;
-    } else {
-        uint64_t ticks64 = ((uint64_t)timeout_ms * (uint64_t)configTICK_RATE_HZ + 999ULL) / 1000ULL;
-        if (ticks64 >= (uint64_t)portMAX_DELAY) {
-            wait_ticks = portMAX_DELAY - 1;
-        } else {
-            wait_ticks = (TickType_t)ticks64;
-        }
-    }
-
+    TickType_t wait_ticks = ms_to_ticks(timeout_ms);
     if (xQueueReceive(handle->rx_queue, out_frame, wait_ticks) != pdTRUE) {
         return ESP_ERR_TIMEOUT;
     }
@@ -678,4 +713,243 @@ esp_err_t can_get_status(can_handle_t handle, can_status_t *out_status)
     out_status->rx_count = (uint32_t)atomic_load_explicit(&handle->rx_count, memory_order_relaxed);
     out_status->rx_drop_count = (uint32_t)atomic_load_explicit(&handle->rx_drop_count, memory_order_relaxed);
     return ESP_OK;
+}
+
+/* ============================================================================
+ * Dual CAN 実装
+ * ============================================================================ */
+
+static bool is_valid_dual_bus_id(can_bus_id_t bus_id)
+{
+    return (bus_id == CAN_BUS_0 || bus_id == CAN_BUS_1);
+}
+
+#if CAN_DUAL_SUPPORTED
+static esp_err_t validate_dual_gpio_pins(const can_dual_config_t *config)
+{
+    const can_config_t *b0 = &config->bus[CAN_BUS_0];
+    const can_config_t *b1 = &config->bus[CAN_BUS_1];
+
+    /* 同一バス内での TX/RX 重複チェック（セルフテスト / ループバック単体試験は許容） */
+    for (int i = 0; i < CAN_BUS_COUNT; i++) {
+        const can_config_t *b = &config->bus[i];
+        if (b->tx_gpio != GPIO_NUM_NC && b->rx_gpio != GPIO_NUM_NC &&
+            b->tx_gpio == b->rx_gpio && !b->enable_self_test && !b->enable_loopback) {
+            ESP_LOGE(TAG, "Dual CAN bus %d has identical TX and RX GPIO (%d)", i, (int)b->tx_gpio);
+            return ESP_ERR_INVALID_ARG;
+        }
+    }
+
+    /* バス0 と バス1 間の GPIO ピン衝突チェック */
+    const gpio_num_t pins0[2] = { b0->tx_gpio, b0->rx_gpio };
+    const gpio_num_t pins1[2] = { b1->tx_gpio, b1->rx_gpio };
+    for (int i = 0; i < 2; i++) {
+        if (pins0[i] == GPIO_NUM_NC) {
+            continue;
+        }
+        for (int j = 0; j < 2; j++) {
+            if (pins1[j] == GPIO_NUM_NC) {
+                continue;
+            }
+            if (pins0[i] == pins1[j]) {
+                ESP_LOGE(TAG, "Dual CAN GPIO conflict: pin %d is assigned to both CAN_BUS_0 and CAN_BUS_1",
+                         (int)pins0[i]);
+                return ESP_ERR_INVALID_ARG;
+            }
+        }
+    }
+    return ESP_OK;
+}
+#endif
+
+static bool can_dual_try_pop_any(struct can_dual_ctx_s *dual, can_bus_id_t *out_bus, can_frame_t *out_frame)
+{
+    uint32_t start = atomic_fetch_add_explicit(&dual->next_rx_bus, 1, memory_order_relaxed) & 1U;
+    for (uint32_t offset = 0; offset < CAN_BUS_COUNT; offset++) {
+        uint32_t idx = (start + offset) & 1U;
+        if (xQueueReceive(dual->bus[idx]->rx_queue, out_frame, 0) == pdTRUE) {
+            if (out_bus != NULL) {
+                *out_bus = (can_bus_id_t)idx;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+esp_err_t can_dual_init(const can_dual_config_t *config, can_dual_handle_t *out_handle)
+{
+    ESP_RETURN_ON_FALSE(config != NULL && out_handle != NULL, ESP_ERR_INVALID_ARG, TAG,
+                        "config or out_handle is NULL");
+
+#if !CAN_DUAL_SUPPORTED
+    ESP_LOGE(TAG, "Dual CAN is not supported on this target (SOC_TWAI_CONTROLLER_NUM=%d < 2)",
+             (int)SOC_TWAI_CONTROLLER_NUM);
+    return ESP_ERR_NOT_SUPPORTED;
+#else
+    ESP_RETURN_ON_ERROR(validate_dual_gpio_pins(config), TAG, "Dual CAN GPIO validation failed");
+
+    esp_err_t ret = ESP_OK;
+    struct can_dual_ctx_s *dual = calloc(1, sizeof(struct can_dual_ctx_s));
+    ESP_RETURN_ON_FALSE(dual != NULL, ESP_ERR_NO_MEM, TAG, "Failed to allocate Dual CAN context");
+
+    dual->rx_notify_sem = xSemaphoreCreateBinary();
+    ESP_GOTO_ON_FALSE(dual->rx_notify_sem != NULL, ESP_ERR_NO_MEM, err, TAG,
+                      "Failed to create Dual CAN RX notify semaphore");
+
+    for (int i = 0; i < CAN_BUS_COUNT; i++) {
+        ESP_GOTO_ON_ERROR(can_init_internal(&config->bus[i], dual->rx_notify_sem, true, &dual->bus[i]),
+                          err, TAG, "Failed to initialize CAN_BUS_%d", i);
+    }
+
+    *out_handle = dual;
+    return ESP_OK;
+
+err:
+    for (int i = CAN_BUS_COUNT - 1; i >= 0; i--) {
+        if (dual->bus[i] != NULL) {
+            (void)can_deinit_internal(dual->bus[i], true);
+            dual->bus[i] = NULL;
+        }
+    }
+    if (dual->rx_notify_sem != NULL) {
+        vSemaphoreDelete(dual->rx_notify_sem);
+    }
+    free(dual);
+    return ret;
+#endif
+}
+
+esp_err_t can_dual_deinit(can_dual_handle_t handle)
+{
+    ESP_RETURN_ON_FALSE(handle != NULL, ESP_ERR_INVALID_ARG, TAG, "handle is NULL");
+
+    esp_err_t first_err = ESP_OK;
+    for (int i = CAN_BUS_COUNT - 1; i >= 0; i--) {
+        if (handle->bus[i] != NULL) {
+            esp_err_t err = can_deinit_internal(handle->bus[i], true);
+            if (err != ESP_OK && first_err == ESP_OK) {
+                first_err = err;
+            }
+            handle->bus[i] = NULL;
+        }
+    }
+
+    if (handle->rx_notify_sem != NULL) {
+        vSemaphoreDelete(handle->rx_notify_sem);
+    }
+    free(handle);
+    return first_err;
+}
+
+can_handle_t can_dual_get_bus(can_dual_handle_t handle, can_bus_id_t bus_id)
+{
+    if (handle == NULL || !is_valid_dual_bus_id(bus_id)) {
+        return NULL;
+    }
+    return handle->bus[(int)bus_id];
+}
+
+esp_err_t can_dual_send_frame(can_dual_handle_t handle, can_bus_id_t bus_id, const can_frame_t *frame)
+{
+    can_handle_t bus = can_dual_get_bus(handle, bus_id);
+    ESP_RETURN_ON_FALSE(bus != NULL, ESP_ERR_INVALID_ARG, TAG, "Invalid Dual CAN handle or bus_id");
+    return can_send_frame(bus, frame);
+}
+
+esp_err_t can_dual_send_data(can_dual_handle_t handle, can_bus_id_t bus_id,
+                             uint16_t id, const uint8_t *data, uint8_t len)
+{
+    can_handle_t bus = can_dual_get_bus(handle, bus_id);
+    ESP_RETURN_ON_FALSE(bus != NULL, ESP_ERR_INVALID_ARG, TAG, "Invalid Dual CAN handle or bus_id");
+    return can_send_data(bus, id, data, len);
+}
+
+esp_err_t can_dual_send_multi(can_dual_handle_t handle, can_bus_id_t bus_id,
+                              const can_frame_t *frames, size_t count)
+{
+    can_handle_t bus = can_dual_get_bus(handle, bus_id);
+    ESP_RETURN_ON_FALSE(bus != NULL, ESP_ERR_INVALID_ARG, TAG, "Invalid Dual CAN handle or bus_id");
+    return can_send_multi(bus, frames, count);
+}
+
+esp_err_t can_dual_send_struct_raw(can_dual_handle_t handle, can_bus_id_t bus_id,
+                                   uint16_t id, const void *data, size_t len)
+{
+    can_handle_t bus = can_dual_get_bus(handle, bus_id);
+    ESP_RETURN_ON_FALSE(bus != NULL, ESP_ERR_INVALID_ARG, TAG, "Invalid Dual CAN handle or bus_id");
+    return can_send_struct_raw(bus, id, data, len);
+}
+
+esp_err_t can_dual_forward(can_dual_handle_t handle, can_bus_id_t to_bus, const can_frame_t *frame)
+{
+    can_handle_t bus = can_dual_get_bus(handle, to_bus);
+    ESP_RETURN_ON_FALSE(bus != NULL && frame != NULL, ESP_ERR_INVALID_ARG, TAG, "Invalid arguments");
+    return can_send_frame(bus, frame);
+}
+
+esp_err_t can_dual_receive_wait(can_dual_handle_t handle, can_bus_id_t *out_bus,
+                                can_frame_t *out_frame, uint32_t timeout_ms)
+{
+    ESP_RETURN_ON_FALSE(handle != NULL && out_frame != NULL, ESP_ERR_INVALID_ARG, TAG, "Invalid arguments");
+
+    if (can_dual_try_pop_any(handle, out_bus, out_frame)) {
+        return ESP_OK;
+    }
+    if (timeout_ms == 0U) {
+        return ESP_ERR_TIMEOUT;
+    }
+
+    if (timeout_ms == CAN_WAIT_FOREVER) {
+        while (1) {
+            (void)xSemaphoreTake(handle->rx_notify_sem, portMAX_DELAY);
+            if (can_dual_try_pop_any(handle, out_bus, out_frame)) {
+                return ESP_OK;
+            }
+        }
+    }
+
+    TickType_t ticks_to_wait = ms_to_ticks(timeout_ms);
+    TimeOut_t timeout_state;
+    vTaskSetTimeOutState(&timeout_state);
+
+    while (1) {
+        if (xTaskCheckForTimeOut(&timeout_state, &ticks_to_wait) != pdFALSE) {
+            return can_dual_try_pop_any(handle, out_bus, out_frame) ? ESP_OK : ESP_ERR_TIMEOUT;
+        }
+        (void)xSemaphoreTake(handle->rx_notify_sem, ticks_to_wait);
+        if (can_dual_try_pop_any(handle, out_bus, out_frame)) {
+            return ESP_OK;
+        }
+    }
+}
+
+esp_err_t can_dual_receive_clear_queue(can_dual_handle_t handle, can_bus_id_t bus_id)
+{
+    can_handle_t bus = can_dual_get_bus(handle, bus_id);
+    ESP_RETURN_ON_FALSE(bus != NULL, ESP_ERR_INVALID_ARG, TAG, "Invalid Dual CAN handle or bus_id");
+    return can_receive_clear_queue(bus);
+}
+
+esp_err_t can_dual_reconfig_filter(can_dual_handle_t handle, can_bus_id_t bus_id,
+                                   const can_filter_config_t *filter)
+{
+    can_handle_t bus = can_dual_get_bus(handle, bus_id);
+    ESP_RETURN_ON_FALSE(bus != NULL, ESP_ERR_INVALID_ARG, TAG, "Invalid Dual CAN handle or bus_id");
+    return can_reconfig_filter(bus, filter);
+}
+
+esp_err_t can_dual_recover(can_dual_handle_t handle, can_bus_id_t bus_id)
+{
+    can_handle_t bus = can_dual_get_bus(handle, bus_id);
+    ESP_RETURN_ON_FALSE(bus != NULL, ESP_ERR_INVALID_ARG, TAG, "Invalid Dual CAN handle or bus_id");
+    return can_recover(bus);
+}
+
+esp_err_t can_dual_get_status(can_dual_handle_t handle, can_bus_id_t bus_id,
+                              can_status_t *out_status)
+{
+    can_handle_t bus = can_dual_get_bus(handle, bus_id);
+    ESP_RETURN_ON_FALSE(bus != NULL, ESP_ERR_INVALID_ARG, TAG, "Invalid Dual CAN handle or bus_id");
+    return can_get_status(bus, out_status);
 }
