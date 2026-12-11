@@ -1,0 +1,3 @@
+dependencies:
+  espidf_CAN_library:
+    path: "../../.."

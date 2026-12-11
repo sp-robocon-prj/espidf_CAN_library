@@ -5,6 +5,10 @@
 			"path": "examples/basic"
 		},
 		{
+			"name": "Example dual_can (Build Target)",
+			"path": "examples/dual_can"
+		},
+		{
 			"name": "Library (root)",
 			"path": "."
 		}

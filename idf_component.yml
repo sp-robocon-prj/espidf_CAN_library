@@ -1,5 +1,5 @@
-version: "1.1.0"
-description: "Classic CAN (11-bit standard ID, non-blocking) library for ESP-IDF esp_driver_twai"
+version: "1.2.0"
+description: "Classic CAN (11-bit standard ID, non-blocking, single & Dual CAN) library for ESP-IDF esp_driver_twai"
 dependencies:
   idf: ">=5.5.0"
 files:

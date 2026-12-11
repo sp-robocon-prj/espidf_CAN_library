@@ -7,6 +7,7 @@
 #include "esp_err.h"
 #include "esp_twai.h"
 #include "esp_twai_onchip.h"
+#include "soc/soc_caps.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -60,6 +61,12 @@ extern "C" {
 
 /** 受信待機で無期限スリープ待機するためのタイムアウト指定値 */
 #define CAN_WAIT_FOREVER            (UINT32_MAX)
+
+/** ターゲットが搭載するハードウェア TWAI (CAN) コントローラ数 */
+#define CAN_MAX_CONTROLLERS         ((size_t)SOC_TWAI_CONTROLLER_NUM)
+
+/** Dual CAN（2系統の同時利用）対応フラグ (1: 対応 / 0: 非対応) */
+#define CAN_DUAL_SUPPORTED          (SOC_TWAI_CONTROLLER_NUM >= 2)
 
 /** 統合CANノードハンドル（1ハンドルで送信・受信・送受信両用に対応） */
 typedef struct can_ctx_s *can_handle_t;
@@ -214,12 +221,17 @@ typedef struct {
 /**
  * @brief 統合CANノードを初期化して有効化する
  *
+ * @note ESP32-C6 / C5 / P4 / S31 など複数 TWAI コントローラ搭載ターゲットでは、
+ *       別々の GPIO 設定で本関数を複数回呼び出すことで複数系統を独立して動作させることも可能です。
+ *       2系統の同時初期化・ピン衝突検証・1タスク統合受信を行う場合は can_dual_init() を推奨します。
+ *
  * @param[in]  config     初期化設定（GPIO・ボーレート・フィルタ設定など）
  * @param[out] out_handle 生成されたハンドルを受け取るポインタ
  * @return
  *      - ESP_OK: 成功
  *      - ESP_ERR_INVALID_ARG: 引数・フィルタID範囲不正
  *      - ESP_ERR_NO_MEM: メモリ不足
+ *      - ESP_ERR_NOT_FOUND: 利用可能なハードウェア TWAI コントローラがない（上限超過）
  *      - その他 ESP-IDF TWAI エラーコード
  */
 esp_err_t can_init(const can_config_t *config, can_handle_t *out_handle);
@@ -228,9 +240,10 @@ esp_err_t can_init(const can_config_t *config, can_handle_t *out_handle);
  * @brief CANノードを停止してリソースを解放する
  *
  * @note can_receive_wait() で待機中のタスクがある場合は、先に待機タスクを終了してから呼び出してください。
+ *       can_dual_init() で生成したバスハンドルには直接呼び出さず、can_dual_deinit() を使用してください。
  *
  * @param[in] handle CANハンドル
- * @return ESP_OK: 成功 / ESP_ERR_INVALID_ARG: 不正なハンドル
+ * @return ESP_OK: 成功 / ESP_ERR_INVALID_ARG: 不正なハンドル / ESP_ERR_INVALID_STATE: Dual CAN 管理下のハンドル
  */
 esp_err_t can_deinit(can_handle_t handle);
 
@@ -474,6 +487,162 @@ esp_err_t can_recover(can_handle_t handle);
  * @return ESP_OK: 成功 / ESP_ERR_INVALID_ARG: 引数不正
  */
 esp_err_t can_get_status(can_handle_t handle, can_status_t *out_status);
+
+/* ============================================================================
+ * Dual CAN API（ESP32-C6 / ESP32-C5 / ESP32-P4 / ESP32-S31 など 2系統対応チップ向け）
+ * ============================================================================ */
+
+/** Dual CAN バス識別子 */
+typedef enum {
+    CAN_BUS_0 = 0,      /**< 1系統目の CAN バス */
+    CAN_BUS_1 = 1,      /**< 2系統目の CAN バス */
+    CAN_BUS_COUNT = 2,  /**< Dual CAN のバス数 */
+} can_bus_id_t;
+
+/** Dual CAN ハンドル（2系統の CAN ノードをまとめて管理） */
+typedef struct can_dual_ctx_s *can_dual_handle_t;
+
+/**
+ * @brief Dual CAN 初期化設定（CAN_BUS_0 / CAN_BUS_1 の個別設定）
+ *
+ * @note 各バスで異なるボーレート・受信フィルタ・リトライ回数を独立して設定できます。
+ */
+typedef struct {
+    can_config_t bus[CAN_BUS_COUNT]; /**< 各バスの初期化設定 */
+} can_dual_config_t;
+
+/**
+ * @brief Dual CAN デフォルト設定マクロ（CAN_BUS_0 と CAN_BUS_1 のピン・ボーレートを一括指定）
+ */
+#define CAN_DUAL_CONFIG_DEFAULT(tx0, rx0, bitrate0, tx1, rx1, bitrate1) { \
+    .bus = {                                                              \
+        CAN_CONFIG_DEFAULT((tx0), (rx0), (bitrate0)),                     \
+        CAN_CONFIG_DEFAULT((tx1), (rx1), (bitrate1)),                     \
+    },                                                                    \
+}
+
+/**
+ * @brief Dual CAN（2系統の CAN トランシーバー）を一括初期化して有効化する
+ *
+ * @note 初期化前に2系統間の GPIO ピン衝突を検証し、片方の初期化に失敗した場合は
+ *       もう片方も確実に解放（ロールバック）します。
+ *       1コントローラのみのターゲット（CAN_DUAL_SUPPORTED == 0）では ESP_ERR_NOT_SUPPORTED を返します。
+ *
+ * @param[in]  config     2系統分の初期化設定
+ * @param[out] out_handle 生成された Dual CAN ハンドルを受け取るポインタ
+ * @return
+ *      - ESP_OK: 成功
+ *      - ESP_ERR_NOT_SUPPORTED: ターゲットが Dual CAN 非対応（SOC_TWAI_CONTROLLER_NUM < 2）
+ *      - ESP_ERR_INVALID_ARG: 引数不正または GPIO ピン重複
+ *      - ESP_ERR_NOT_FOUND: 利用可能なハードウェア TWAI コントローラが不足
+ *      - ESP_ERR_NO_MEM: メモリ不足
+ *      - その他 ESP-IDF TWAI エラーコード
+ */
+esp_err_t can_dual_init(const can_dual_config_t *config, can_dual_handle_t *out_handle);
+
+/**
+ * @brief Dual CAN の2系統をすべて停止してリソースを解放する
+ *
+ * @note can_dual_receive_wait() または個別バスの can_receive_wait() で待機中のタスクがある場合は、
+ *       先に待機タスクを終了してから呼び出してください。
+ *
+ * @param[in] handle Dual CAN ハンドル
+ * @return ESP_OK: 成功 / ESP_ERR_INVALID_ARG: 不正なハンドル
+ */
+esp_err_t can_dual_deinit(can_dual_handle_t handle);
+
+/**
+ * @brief Dual CAN から指定バスの個別 can_handle_t を取得する
+ *
+ * @note 取得したハンドルは既存の can_send_*() / can_receive_wait() / can_reconfig_filter() 等でそのまま使用できます。
+ *       ただし解放は必ず can_dual_deinit() で行ってください（個別の can_deinit() は不可）。
+ *
+ * @param[in] handle Dual CAN ハンドル
+ * @param[in] bus_id バス識別子 (CAN_BUS_0 または CAN_BUS_1)
+ * @return 個別の CAN ハンドル（引数不正時は NULL）
+ */
+can_handle_t can_dual_get_bus(can_dual_handle_t handle, can_bus_id_t bus_id);
+
+/**
+ * @brief 指定バスへ標準IDフレームを1件即送信する（非ブロッキング）
+ */
+esp_err_t can_dual_send_frame(can_dual_handle_t handle, can_bus_id_t bus_id, const can_frame_t *frame);
+
+/**
+ * @brief 指定バスへ ID・データポインタ・長さ指定で1件即送信する（非ブロッキング）
+ */
+esp_err_t can_dual_send_data(can_dual_handle_t handle, can_bus_id_t bus_id,
+                             uint16_t id, const uint8_t *data, uint8_t len);
+
+/**
+ * @brief 指定バスへ複数フレームを一括即送信する（非ブロッキング）
+ */
+esp_err_t can_dual_send_multi(can_dual_handle_t handle, can_bus_id_t bus_id,
+                              const can_frame_t *frames, size_t count);
+
+/**
+ * @brief 指定バスへ生データを即送信する（通常は can_dual_send_struct() を使用）
+ */
+esp_err_t can_dual_send_struct_raw(can_dual_handle_t handle, can_bus_id_t bus_id,
+                                   uint16_t id, const void *data, size_t len);
+
+/**
+ * @brief 指定バスへ任意の構造体（8バイト以下）を即送信する（非ブロッキング）
+ */
+#define can_dual_send_struct(handle, bus_id, id, struct_ptr) \
+    (CAN_INTERNAL_CHECK_STRUCT_SIZE(struct_ptr), \
+     can_dual_send_struct_raw((handle), (bus_id), (id), (struct_ptr), sizeof(*(struct_ptr))))
+
+/**
+ * @brief 受信したフレームを別のバスへそのまま転送する（ゲートウェイ／ブリッジ用途・非ブロッキング）
+ *
+ * @param[in] handle Dual CAN ハンドル
+ * @param[in] to_bus 転送先バス (CAN_BUS_0 または CAN_BUS_1)
+ * @param[in] frame  転送するフレーム
+ * @return esp_err_t（can_send_frame と同じ）
+ */
+esp_err_t can_dual_forward(can_dual_handle_t handle, can_bus_id_t to_bus, const can_frame_t *frame);
+
+/**
+ * @brief CAN_BUS_0 / CAN_BUS_1 の両方から1フレーム到着をイベント駆動待機して取り出す
+ *
+ * @note 1つの受信タスクで2系統を同時に待ち受けできます。
+ *       各バスの受信キューは独立しているため、片方が高負荷でももう片方のフレームが押し出されません。
+ *       また内部でラウンドロビン取得を行うため、片方のバスが連続受信してももう片方が飢餓状態になりません。
+ *
+ * @param[in]  handle     Dual CAN ハンドル
+ * @param[out] out_bus    受信元のバス識別子格納先 (不要な場合は NULL 可)
+ * @param[out] out_frame  受信フレームの格納先
+ * @param[in]  timeout_ms 最大待機時間 [ms] (0: 待機なし / CAN_WAIT_FOREVER: 無期限待機)
+ * @return
+ *      - ESP_OK: 受信フレームを取得
+ *      - ESP_ERR_TIMEOUT: タイムアウト（両バスとも未読フレームなし）
+ *      - ESP_ERR_INVALID_ARG: 引数不正
+ */
+esp_err_t can_dual_receive_wait(can_dual_handle_t handle, can_bus_id_t *out_bus,
+                                can_frame_t *out_frame, uint32_t timeout_ms);
+
+/**
+ * @brief 指定バスの受信キュー内未読フレームをすべて破棄する
+ */
+esp_err_t can_dual_receive_clear_queue(can_dual_handle_t handle, can_bus_id_t bus_id);
+
+/**
+ * @brief 指定バスの受信フィルタを実行中に再設定する
+ */
+esp_err_t can_dual_reconfig_filter(can_dual_handle_t handle, can_bus_id_t bus_id,
+                                   const can_filter_config_t *filter);
+
+/**
+ * @brief 指定バスの Bus-Off 状態からの復帰処理を開始する
+ */
+esp_err_t can_dual_recover(can_dual_handle_t handle, can_bus_id_t bus_id);
+
+/**
+ * @brief 指定バスの状態と送受信統計を取得する
+ */
+esp_err_t can_dual_get_status(can_dual_handle_t handle, can_bus_id_t bus_id,
+                              can_status_t *out_status);
 
 #ifdef __cplusplus
 }

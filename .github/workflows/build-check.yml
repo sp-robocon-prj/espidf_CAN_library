@@ -62,3 +62,39 @@ jobs:
           . "$IDF_PATH/export.sh"
           idf.py --preview set-target ${{ matrix.target }}
           idf.py build
+
+  build-dual:
+    name: Build Dual CAN (${{ matrix.idf }} / ${{ matrix.target }})
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:${{ matrix.idf }}
+    strategy:
+      fail-fast: false
+      matrix:
+        idf:
+          - release-v5.5
+          - release-v6.0
+          - release-v6.1
+          - release-v6.2
+        # Dual CAN (SOC_TWAI_CONTROLLER_NUM >= 2) 対応ターゲット
+        target:
+          - esp32c5
+          - esp32c6
+          - esp32p4
+          - esp32s31
+        exclude:
+          # esp32s31 は ESP-IDF v6.1 以降で対応
+          - idf: release-v5.5
+            target: esp32s31
+          - idf: release-v6.0
+            target: esp32s31
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build dual_can example (${{ matrix.idf }} / ${{ matrix.target }})
+        working-directory: examples/dual_can
+        run: |
+          . "$IDF_PATH/export.sh"
+          idf.py --preview set-target ${{ matrix.target }}
+          idf.py build
